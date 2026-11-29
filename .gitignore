@@ -25,4 +25,4 @@ venv/
 .idea/
 .vscode/
 
-hello.py
+test_result/

@@ -16,6 +16,8 @@ import json
 from zai import ZhipuAiClient
 from pathlib import Path
 
+
+# ========================== BASE CONFIG ==========================
 try:
     import readline
     # macOS 的 libedit 在处理中文输入时有退格问题，这四行修复它
@@ -25,24 +27,6 @@ try:
     readline.parse_and_bind('set convert-meta off')
 except ImportError:
     pass
-
-# ── 过程直播输出 ──
-RESET = "\033[0m"
-C_MODEL, C_CALL, C_RESULT, C_ERR = "\033[32m", "\033[33m", "\033[90m", "\033[31m"
-
-def print_call(name: str, arguments: str):
-    # arguments 原样打 JSON，观察模型行为主要看这个
-    print(f"{C_CALL}>> {name}({arguments}){RESET}")
-
-def print_result(output: str, max_lines: int = 20):
-    lines = output.splitlines()
-    if len(lines) > max_lines:  # 超长只留头尾
-        output = ("\n".join(lines[: max_lines // 2])
-                  + f"\n... ({len(lines) - max_lines} lines omitted) ..."
-                  + "\n".join(lines[-(max_lines // 2) :]))
-    color = C_ERR if output.startswith("Error") else C_RESULT
-    print(f"{color}{output}{RESET}")
-
 
 # 声明 大模型client
 client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
@@ -56,17 +40,32 @@ SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act
 
 WORKDIR = Path.cwd()
 
-# ═══════════════════════════════════════════════════════════
-#  FROM s01 (unchanged)
-# ═══════════════════════════════════════════════════════════
+# ========================== 输出 ==========================
+RESET = "\033[0m"
+C_MODEL, C_CALL, C_RESULT, C_ERR = "\033[32m", "\033[33m", "\033[90m", "\033[31m"
+
+def print_call(name: str, arguments: str):
+    # arguments 原样打 JSON，观察模型行为主要看这个
+    print(f"{C_CALL}>> {name}({arguments}){RESET}")
+
+def print_result(output: str, max_lines: int = 20):
+    lines = output.splitlines()
+    if len(lines) > max_lines:  # 超长只留头尾
+        output = ("\n".join(lines[: max_lines // 2])
+                    + f"\n... ({len(lines) - max_lines} lines omitted) ..."
+                    + "\n".join(lines[-(max_lines // 2) :]))
+    color = C_ERR if output.startswith("Error") else C_RESULT
+    print(f"{color}{output}{RESET}")
+
+# ========================== TOOLS ==========================
 def run_bash(command: str) -> str:
     dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
     if any(d in command for d in dangerous):
         return "Error: Dangerous command blocked"
     try:
         r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=120)
+                            capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
@@ -74,9 +73,6 @@ def run_bash(command: str) -> str:
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}"
     
-# ═══════════════════════════════════════════════════════════
-#  NEW in s02: 4 个新工具
-# ═══════════════════════════════════════════════════════════
 def safe_path(p: str) -> Path:
     path = (WORKDIR / p).resolve()
     if not path.is_relative_to(WORKDIR):
@@ -122,9 +118,7 @@ def run_glob(pattern: str) -> str:
         return "\n".join(results) if results else "(no matches)"
     except Exception as e:
         return f"Error: {e}"
-# ═══════════════════════════════════════════════════════════
-#  NEW in s02: 工具定义（s01 只有一个 bash，现在扩展到 5 个）
-# ═══════════════════════════════════════════════════════════
+    
 TOOLS = [
     {
         "type": "function",
@@ -167,9 +161,7 @@ TOOLS = [
         },
     },
 ]
-# ═══════════════════════════════════════════════════════════
-#  NEW in s02: 工具分发映射（s01 是硬编码 run_bash，现在改为查表）
-# ═══════════════════════════════════════════════════════════
+
 TOOL_HANDLERS = {
     "bash": run_bash, 
     "read_file": run_read, 
@@ -178,6 +170,66 @@ TOOL_HANDLERS = {
     "glob": run_glob,
 }
 
+# ========================== PERMISSION ==========================
+# 01 - 直接拒绝
+DENY_LIST = [
+    "rm -rf /", "sudo", "shutdown", "reboot",
+    "mkfs", "dd if=", "> /dev/sda",
+]
+
+def check_deny_list(command: str) -> str | None:
+    for pattern in DENY_LIST:
+        if pattern in command:
+            return f"Blocked: '{pattern}' is on the deny list"
+    
+    return None
+
+# 02 - 询问
+PERMISSION_RULES = [
+    {
+        "tools": ["write_file", "edit_file"],
+        "check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
+        "message": "Writing outside workspace",
+    },
+    {
+        "tools": ["bash"],
+        "check": lambda args: any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
+        "message": "Potentially destructive command",
+    },
+]
+
+def check_rules(tool_name: str, args: dict) -> str | None:
+    for rule in PERMISSION_RULES:
+        if tool_name in rule["tools"] and rule["check"](args):
+            return rule["message"]
+    return None
+
+# 03 - 等待用户输入
+def ask_user(tool_name: str, args: dict, reason: str) -> str:
+    print(f"\n⚠  {reason}")
+    print(f"   Tool: {tool_name}({args})")
+    choice = input("   Allow? [y/N] ").strip().lower()
+    return "allow" if choice in ("y", "yes") else "deny"
+
+def check_permission(name, args) -> bool:
+    # 闸门 1: 硬拒绝
+    if name == "bash":
+        reason = check_deny_list(args)
+        if reason:
+            print(f"\n⛔ {reason}")
+            return False
+        
+    # 闸门 2 + 3: 规则匹配 → 用户审批
+    reason = check_rules(name, args)
+    if reason:
+        decision = ask_user(name, args, reason)
+        if decision == "deny":
+            return False
+
+    return True
+
+
+# ========================== Agent Loop ==========================
 def agent_loop(messages):
     while True:
         # 将消息组发给大模型，得到大模型的返回内容
@@ -207,16 +259,17 @@ def agent_loop(messages):
         # 逐个执行工具调用，每条结果作为独立的 tool 消息回传
         for call in msg.tool_calls:
             function_name = call.function.name
-            handler = TOOL_HANDLERS.get(function_name)
-            if handler:
-                try:
+            
+            if not check_permission(call.function.name, call.function.arguments):
+                output = f"Error: permission denied: {function_name}"
+            else:
+                handler = TOOL_HANDLERS.get(function_name)
+                if not handler:
+                    output = f"Error: unknown tool: {function_name}"
+                else:
                     # arguments 是 JSON 字符串，解析成参数字典后按关键字参数分发
                     args = json.loads(call.function.arguments)
                     output = handler(**args)
-                except (json.JSONDecodeError, TypeError) as e:
-                    output = f"Error: invalid tool arguments: {e}"
-            else:
-                output = f"Error: unknown tool: {function_name}"
 
             print_result(output)
             messages.append({
@@ -225,6 +278,8 @@ def agent_loop(messages):
                 "content": output,
             })
         
+        
+# ========================== MAIN ==========================
 if __name__ == "__main__":
     print("s01: Agent Loop")
     print("输入问题，回车发送。输入 q 退出。\n")

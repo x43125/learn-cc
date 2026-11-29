@@ -34,6 +34,7 @@ client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
 # 模型选择
 # MODEL = os.environ["ZHIPU_MODEL_ID"]
 MODEL = "glm-4.5-flash"
+# MODEL = "glm-4.5"
 
 # system prompt
 SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."
@@ -176,6 +177,7 @@ DENY_LIST = [
     "rm -rf /", "sudo", "shutdown", "reboot",
     "mkfs", "dd if=", "> /dev/sda",
 ]
+DESTRUCTIVE = ["rm ", "> /etc/", "chmod 777"]
 
 def check_deny_list(command: str) -> str | None:
     for pattern in DENY_LIST:
@@ -211,23 +213,77 @@ def ask_user(tool_name: str, args: dict, reason: str) -> str:
     choice = input("   Allow? [y/N] ").strip().lower()
     return "allow" if choice in ("y", "yes") else "deny"
 
-def check_permission(name, args: dict) -> bool:
-    # 闸门 1: 硬拒绝（args 是解析后的 dict，从里面取 command 字段）
-    if name == "bash":
-        reason = check_deny_list(args.get("command", ""))
-        if reason:
-            print(f"\n⛔ {reason}")
-            return False
-        
-    # 闸门 2 + 3: 规则匹配 → 用户审批
-    reason = check_rules(name, args)
-    if reason:
-        decision = ask_user(name, args, reason)
-        if decision == "deny":
-            return False
+# ========================== HOOKS ==========================
+HOOKS = {
+    "UserPromptSubmit": [],
+    "PreToolUse": [],
+    "PostToolUse": [],
+    "Stop": []
+}
 
-    return True
+def register_hook(event: str, callback):
+    HOOKS[event].append(callback)
 
+def trigger_hooks(event: str, *args):
+    for callback in HOOKS[event]:
+        result = callback(*args)
+        if result is not None:
+            return result
+    return None
+
+def permission_hook(tool_name: str, args: dict):
+    if tool_name == "bash":
+        command = args.get("command", "")
+        for pattern in DENY_LIST:
+            if pattern in command:
+                print(f"\n\033[31m⛔ Blocked: '{pattern}'\033[0m")
+                return "Permission denied by deny list"
+
+        for kw in DESTRUCTIVE:
+            if kw in command:
+                print(f"\n\033[33m⚠  Potentially destructive command\033[0m")
+                print(f"   Tool: {tool_name}({args})")
+                choice = input("   Allow? [y/N] ").strip().lower()
+                if choice not in ("y", "yes"):
+                    return "Permission denied by user"
+    if tool_name in ("write_file", "edit_file"):
+        path = args.get("path", "")
+        if not (WORKDIR / path).resolve().is_relative_to(WORKDIR):
+            print(f"\n\033[33m⚠  Writing outside workspace\033[0m")
+            print(f"   Tool: {tool_name}({args})")
+            choice = input("   Allow? [y/N] ").strip().lower()
+            if choice not in ("y", "yes"):
+                return "Permission denied by user"
+    return None
+
+def log_hook(tool_name: str, args: dict):
+    args_preview = str(list(args.values())[:2])[:60]
+    print(f"\033[90m[HOOK] {tool_name}({args_preview})\033[0m")
+    return None
+
+def large_output_hook(tool_name: str, args: dict, output: str):
+    """PostToolUse: warn on large output."""
+    if len(output) > 100000:
+        print(f"\033[33m[HOOK] ⚠ Large output from {tool_name}: {len(output)} chars\033[0m")
+    return None
+
+# UserPromptSubmit hook: log user input before it reaches the LLM
+def context_inject_hook(query: str):
+    print(f"\033[90m[HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
+    return None
+
+# Stop hook: print summary when loop is about to exit
+def summary_hook(messages: list):
+    # OpenAI 风格里工具结果是独立的 role:"tool" 消息，直接按 role 统计
+    tool_count = sum(1 for m in messages if m.get("role") == "tool")
+    print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
+    return None
+
+register_hook("UserPromptSubmit", context_inject_hook)
+register_hook("PreToolUse", permission_hook)
+register_hook("PreToolUse", log_hook)
+register_hook("PostToolUse", large_output_hook)
+register_hook("Stop", summary_hook)
 
 # ========================== Agent Loop ==========================
 def agent_loop(messages):
@@ -254,6 +310,9 @@ def agent_loop(messages):
 
         # 如果不需要用工具则返回
         if not msg.tool_calls:
+            force = trigger_hooks("Stop", messages)
+            if force:
+                messages.append({"role": "user", "content": force})
             return
 
         # 逐个执行工具调用，每条结果作为独立的 tool 消息回传
@@ -272,19 +331,25 @@ def agent_loop(messages):
                     "content": output,
                 })
                 continue
+            
+            # PreToolUse：返回非 None = 拦截，字符串作为拒绝原因回传给模型
+            denied = trigger_hooks("PreToolUse", function_name, args)
+            if denied:
+                print_result(denied)
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": denied})
+                continue
 
-            if not check_permission(function_name, args):
-                output = f"Error: permission denied: {function_name}"
+            handler = TOOL_HANDLERS.get(function_name)
+            if not handler:
+                output = f"Error: unknown tool: {function_name}"
             else:
-                handler = TOOL_HANDLERS.get(function_name)
-                if not handler:
-                    output = f"Error: unknown tool: {function_name}"
-                else:
-                    try:
-                        output = handler(**args)
-                    except TypeError as e:
-                        output = f"Error: invalid tool arguments: {e}"
+                try:
+                    output = handler(**args)
+                except TypeError as e:
+                    output = f"Error: invalid tool arguments: {e}"
 
+            # PostToolUse：工具执行后（只观察，不拦截）
+            trigger_hooks("PostToolUse", function_name, args, output)
             print_result(output)
             messages.append({
                 "role": "tool",
@@ -295,8 +360,8 @@ def agent_loop(messages):
         
 # ========================== MAIN ==========================
 if __name__ == "__main__":
-    print("s01: Agent Loop")
-    print("输入问题，回车发送。输入 q 退出。\n")
+    print("s04: Hooks — extension logic on hooks, loop stays clean")
+    print("Type a question, press Enter. Type q to quit.\n")
     
     history = []
     history.append({"role": "system", "content": SYSTEM})
@@ -310,6 +375,7 @@ if __name__ == "__main__":
         if query.strip().lower() in ("q", "exit", ""):
             break
         
+        trigger_hooks("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
         agent_loop(history)
         # 最后一条是模型不再调工具时的最终回答

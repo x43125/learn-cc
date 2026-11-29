@@ -14,6 +14,7 @@ import os
 import subprocess
 import json
 from zai import ZhipuAiClient
+from pathlib import Path
 
 try:
     import readline
@@ -34,35 +35,129 @@ MODEL = "glm-4.5-flash"
 
 # system prompt
 SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."
-    
-# 供大模型熟悉的我们支持的工具
+
+WORKDIR = Path.cwd()
+
+# ═══════════════════════════════════════════════════════════
+#  FROM s01 (unchanged)
+# ═══════════════════════════════════════════════════════════
+def run_bash(command: str) -> str:
+    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
+    if any(d in command for d in dangerous):
+        return "Error: Dangerous command blocked"
+    try:
+        r = subprocess.run(command, shell=True, cwd=WORKDIR,
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        out = (r.stdout + r.stderr).strip()
+        return out[:50000] if out else "(no output)"
+    except subprocess.TimeoutExpired:
+        return "Error: Timeout (120s)"
+    except (FileNotFoundError, OSError) as e:
+        return f"Error: {e}"
+# ═══════════════════════════════════════════════════════════
+#  NEW in s02: 4 个新工具
+# ═══════════════════════════════════════════════════════════
+def safe_path(p: str) -> Path:
+    path = (WORKDIR / p).resolve()
+    if not path.is_relative_to(WORKDIR):
+        raise ValueError(f"Path escapes workspace: {p}")
+    return path
+def run_read(path: str, limit: int | None = None) -> str:
+    try:
+        lines = safe_path(path).read_text().splitlines()
+        if limit and limit < len(lines):
+            lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error: {e}"
+def run_write(path: str, content: str) -> str:
+    try:
+        file_path = safe_path(path)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content)
+        return f"Wrote {len(content)} bytes to {path}"
+    except Exception as e:
+        return f"Error: {e}"
+def run_edit(path: str, old_text: str, new_text: str) -> str:
+    try:
+        file_path = safe_path(path)
+        text = file_path.read_text()
+        if old_text not in text:
+            return f"Error: text not found in {path}"
+        file_path.write_text(text.replace(old_text, new_text, 1))
+        return f"Edited {path}"
+    except Exception as e:
+        return f"Error: {e}"
+def run_glob(pattern: str) -> str:
+    import glob as g
+    try:
+        results = []
+        for match in g.glob(pattern, root_dir=WORKDIR):
+            if (WORKDIR / match).resolve().is_relative_to(WORKDIR):
+                results.append(match)
+        return "\n".join(results) if results else "(no matches)"
+    except Exception as e:
+        return f"Error: {e}"
+# ═══════════════════════════════════════════════════════════
+#  NEW in s02: 工具定义（s01 只有一个 bash，现在扩展到 5 个）
+# ═══════════════════════════════════════════════════════════
 TOOLS = [
     {
         "type": "function",
-        "function": {  # 格式
-            "name": "bash",  # 名
-            "description": "Run a shell command",  # 描述
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string"
-                        }
-                    },
-                "required": ["command"]
-            }  
-        }
-    }
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read file contents.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write content to a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace exact text in a file once.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": "Find files matching a glob pattern.",
+            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]},
+        },
+    },
 ]
+# ═══════════════════════════════════════════════════════════
+#  NEW in s02: 工具分发映射（s01 是硬编码 run_bash，现在改为查表）
+# ═══════════════════════════════════════════════════════════
+TOOL_HANDLERS = {
+    "bash": run_bash, 
+    "read_file": run_read, 
+    "write_file": run_write,
+    "edit_file": run_edit, 
+    "glob": run_glob,
+}
 
 def agent_loop(messages):
     while True:
         # 将消息组发给大模型，得到大模型的返回内容
-        # 这是ant的声明方式
-        # response = client.messages.create(
-        #     model = MODEL, system = SYSTEM, messages = messages,
-        #     tools = TOOLS, max_tokens = 8000,
-        # )
         response = client.chat.completions.create(
                     model = MODEL, 
                     messages = messages,
@@ -71,44 +166,34 @@ def agent_loop(messages):
                 )
 
         # 将大模型返回的内容，加到消息组，用于下一次发给大模型
-        messages.append({"role": "assistant", "content": response.choices[0].message.content})
-        
+        # 必须保留 tool_calls 字段，否则后面回传工具结果时协议对不上
+        msg = response.choices[0].message
+        messages.append(msg.model_dump(exclude_none=True))
+
         # 如果不需要用工具则返回
-        if not response.choices[0].message.tool_calls:
+        if not msg.tool_calls:
             return
-        
-        # 工具执行结果
-        results = []
-        for block in response.choices[0].message.tool_calls:
-            # 执行工具
-            output = run_bash(block.function.arguments)
-            # 将返回值放到results
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": block.id,
-                "content": output
+
+        # 逐个执行工具调用，每条结果作为独立的 tool 消息回传
+        for call in msg.tool_calls:
+            function_name = call.function.name
+            handler = TOOL_HANDLERS.get(function_name)
+            if handler:
+                try:
+                    # arguments 是 JSON 字符串，解析成参数字典后按关键字参数分发
+                    args = json.loads(call.function.arguments)
+                    output = handler(**args)
+                except (json.JSONDecodeError, TypeError) as e:
+                    output = f"Error: invalid tool arguments: {e}"
+            else:
+                output = f"Error: unknown tool: {function_name}"
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": output,
             })
-                
-        # 将工具的调用结果放到messages里
-        messages.append({"role": "user", "content": results})
         
-
-def run_bash(command) -> str:
-    # 危险操作直接报错返回
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]    
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
-
-    try:
-        # 子进程执行
-        r = subprocess.run(command, shell=True, cwd=os.getcwd(), capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Error: Timeout(120s)"
-    except (FileNotFoundError, OSError) as e:
-        return f"Error: {e}"    
-    
 if __name__ == "__main__":
     print("s01: Agent Loop")
     print("输入问题，回车发送。输入 q 退出。\n")
@@ -127,12 +212,8 @@ if __name__ == "__main__":
         
         history.append({"role": "user", "content": query})
         agent_loop(history)
-        # 取最后一条消息就是大模型的最后的返回
-        response_content = history[-1]["content"]
-        if isinstance(response_content, list):
-            for block in response_content:
-                # if getattr(block, "type", None) == "test":
-                print(block)
-        else:
-            print(response_content)
+        # 最后一条是模型不再调工具时的最终回答
+        answer = history[-1].get("content")
+        if answer:
+            print(answer)
         print()

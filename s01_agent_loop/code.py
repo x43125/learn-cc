@@ -211,10 +211,10 @@ def ask_user(tool_name: str, args: dict, reason: str) -> str:
     choice = input("   Allow? [y/N] ").strip().lower()
     return "allow" if choice in ("y", "yes") else "deny"
 
-def check_permission(name, args) -> bool:
-    # 闸门 1: 硬拒绝
+def check_permission(name, args: dict) -> bool:
+    # 闸门 1: 硬拒绝（args 是解析后的 dict，从里面取 command 字段）
     if name == "bash":
-        reason = check_deny_list(args)
+        reason = check_deny_list(args.get("command", ""))
         if reason:
             print(f"\n⛔ {reason}")
             return False
@@ -259,17 +259,31 @@ def agent_loop(messages):
         # 逐个执行工具调用，每条结果作为独立的 tool 消息回传
         for call in msg.tool_calls:
             function_name = call.function.name
-            
-            if not check_permission(call.function.name, call.function.arguments):
+            # OpenAI 风格：arguments 是 JSON 字符串，先解析成 dict，
+            # 权限检查和参数分发都基于这个 dict
+            try:
+                args = json.loads(call.function.arguments)
+            except json.JSONDecodeError as e:
+                output = f"Error: invalid tool arguments: {e}"
+                print_result(output)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": output,
+                })
+                continue
+
+            if not check_permission(function_name, args):
                 output = f"Error: permission denied: {function_name}"
             else:
                 handler = TOOL_HANDLERS.get(function_name)
                 if not handler:
                     output = f"Error: unknown tool: {function_name}"
                 else:
-                    # arguments 是 JSON 字符串，解析成参数字典后按关键字参数分发
-                    args = json.loads(call.function.arguments)
-                    output = handler(**args)
+                    try:
+                        output = handler(**args)
+                    except TypeError as e:
+                        output = f"Error: invalid tool arguments: {e}"
 
             print_result(output)
             messages.append({

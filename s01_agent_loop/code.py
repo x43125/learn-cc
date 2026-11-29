@@ -26,6 +26,24 @@ try:
 except ImportError:
     pass
 
+# ── 过程直播输出 ──
+RESET = "\033[0m"
+C_MODEL, C_CALL, C_RESULT, C_ERR = "\033[32m", "\033[33m", "\033[90m", "\033[31m"
+
+def print_call(name: str, arguments: str):
+    # arguments 原样打 JSON，观察模型行为主要看这个
+    print(f"{C_CALL}>> {name}({arguments}){RESET}")
+
+def print_result(output: str, max_lines: int = 20):
+    lines = output.splitlines()
+    if len(lines) > max_lines:  # 超长只留头尾
+        output = ("\n".join(lines[: max_lines // 2])
+                  + f"\n... ({len(lines) - max_lines} lines omitted) ..."
+                  + "\n".join(lines[-(max_lines // 2) :]))
+    color = C_ERR if output.startswith("Error") else C_RESULT
+    print(f"{color}{output}{RESET}")
+
+
 # 声明 大模型client
 client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
 
@@ -55,6 +73,7 @@ def run_bash(command: str) -> str:
         return "Error: Timeout (120s)"
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}"
+    
 # ═══════════════════════════════════════════════════════════
 #  NEW in s02: 4 个新工具
 # ═══════════════════════════════════════════════════════════
@@ -63,6 +82,7 @@ def safe_path(p: str) -> Path:
     if not path.is_relative_to(WORKDIR):
         raise ValueError(f"Path escapes workspace: {p}")
     return path
+
 def run_read(path: str, limit: int | None = None) -> str:
     try:
         lines = safe_path(path).read_text().splitlines()
@@ -71,6 +91,7 @@ def run_read(path: str, limit: int | None = None) -> str:
         return "\n".join(lines)
     except Exception as e:
         return f"Error: {e}"
+    
 def run_write(path: str, content: str) -> str:
     try:
         file_path = safe_path(path)
@@ -79,6 +100,7 @@ def run_write(path: str, content: str) -> str:
         return f"Wrote {len(content)} bytes to {path}"
     except Exception as e:
         return f"Error: {e}"
+    
 def run_edit(path: str, old_text: str, new_text: str) -> str:
     try:
         file_path = safe_path(path)
@@ -89,6 +111,7 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
         return f"Edited {path}"
     except Exception as e:
         return f"Error: {e}"
+    
 def run_glob(pattern: str) -> str:
     import glob as g
     try:
@@ -168,6 +191,13 @@ def agent_loop(messages):
         # 将大模型返回的内容，加到消息组，用于下一次发给大模型
         # 必须保留 tool_calls 字段，否则后面回传工具结果时协议对不上
         msg = response.choices[0].message
+
+        # 模型这轮“想了什么、要调什么”
+        if msg.tool_calls and msg.content:
+            print(f"{C_MODEL}{msg.content}{RESET}")   # 调工具前的话
+        for call in (msg.tool_calls or []):
+            print_call(call.function.name, call.function.arguments)
+
         messages.append(msg.model_dump(exclude_none=True))
 
         # 如果不需要用工具则返回
@@ -188,6 +218,7 @@ def agent_loop(messages):
             else:
                 output = f"Error: unknown tool: {function_name}"
 
+            print_result(output)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.id,

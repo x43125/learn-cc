@@ -27,12 +27,17 @@ except ImportError:
     pass
 
 # 声明 大模型client
-client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
+# client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
 
 # 模型选择
 # MODEL = os.environ["ZHIPU_MODEL_ID"]
-MODEL = "glm-4.5-flash"
+# MODEL = "glm-4.5-flash"
 # MODEL = "glm-4.5"
+
+# 本地 Ollama：OpenAI 兼容端点，无需真实 API Key（占位即可）
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
 
 # system prompt
 SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."

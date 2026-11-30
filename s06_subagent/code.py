@@ -34,7 +34,6 @@ except ImportError:
 # MODEL = "glm-4.5-flash"
 # MODEL = "glm-4.5"
 
-# 本地 Ollama：OpenAI 兼容端点，无需真实 API Key（占位即可）
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
 client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
@@ -271,7 +270,7 @@ TOOLS = [
         "function":{
             "name": "task",
             "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
-            "input_schema": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]},
+            "parameters": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]},
         }
     }
 ]

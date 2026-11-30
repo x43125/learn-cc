@@ -27,7 +27,14 @@ except ImportError:
     pass
 
 # 本地 Ollama：OpenAI 兼容端点，无需真实 API Key（占位即可）
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+# 清掉 VPN 设置的代理变量，避免 localhost 请求被代理截走返回 502
+for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+    os.environ.pop(_k, None)
+
+# base_url 优先级：OLLAMA_BASE_URL > OLLAMA_HOST（ollama ps 同源）> localhost 默认
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL") or (
+    f"http://{os.environ['OLLAMA_HOST']}/v1" if os.environ.get("OLLAMA_HOST") else "http://localhost:11434/v1"
+)
 MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
 client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
 

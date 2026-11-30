@@ -39,12 +39,27 @@ OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
 client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
 
-# system prompt
-SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."
-
 WORKDIR = Path.cwd()
 
+# system prompt
+SYSTEM =(
+    f"You are a coding agent at {WORKDIR}. "
+    "For complex sub-problems, use the task tool to spawn a subagent."
+)
+
+SUB_SYSTEM = (
+    f"You are a coding agent at {WORKDIR}. "
+    "Complete the task you were given, then return a concise summary. "
+    "Do not delegate further."
+)
+
 # ========================== TOOLS ==========================
+def safe_path(p: str) -> Path:
+    path = (WORKDIR / p).resolve()
+    if not path.is_relative_to(WORKDIR):
+        raise ValueError(f"Path escapes workspace: {p}")
+    return path
+
 def run_bash(command: str) -> str:
     dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
     if any(d in command for d in dangerous):
@@ -59,12 +74,6 @@ def run_bash(command: str) -> str:
         return "Error: Timeout (120s)"
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}"
-    
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
 
 def run_read(path: str, limit: int | None = None) -> str:
     try:
@@ -127,7 +136,6 @@ def _normalize_todos(todos):
             return None, f"Error: todos[{i}] has invalid status '{t['status']}'"
     return todos, None
         
-# ========================== TODOS ==========================
 def run_todo_write(todos: list) -> str:
     global CURRENT_TODOS
     todos, error = _normalize_todos(todos)
@@ -140,7 +148,75 @@ def run_todo_write(todos: list) -> str:
         lines.append(f"  [{icon}] {t['content']}")
     print("\n".join(lines))
     return f"Updated {len(CURRENT_TODOS)} tasks"
+
+def extract_text(content) -> str:
+    """Extract text from message content blocks."""
+    if not isinstance(content, list):
+        return str(content)
+    return "\n".join(getattr(b, "text", "") for b in content if getattr(b, "type", None) == "text")
+
+def spawn_subagent(description: str) -> str:
+    """Spawn a subagent with fresh messages[], return summary only."""
+    print(f"\n\033[35m[Subagent spawned]\033[0m")
+    messages = []
+    messages.append({"role": "system", "content": SUB_SYSTEM})
+    messages.append({"role": "user", "content": description})
     
+    for _ in range(30):
+        response = client.chat.completions.create(model=MODEL, messages=messages, tools=SUB_TOOLS, tool_choice="auto")
+        msg = response.choices[0].message
+        messages.append(msg.model_dump(exclude_none=True))
+        # 如果不需要用工具则返回
+        if not msg.tool_calls:
+            break
+        
+        # 逐个执行工具调用，每条结果作为独立的 tool 消息回传
+        for call in msg.tool_calls:
+            function_name = call.function.name
+            # OpenAI 风格：arguments 是 JSON 字符串，先解析成 dict，
+            # 权限检查和参数分发都基于这个 dict
+            try:
+                args = json.loads(call.function.arguments)
+            except json.JSONDecodeError as e:
+                output = f"Error: invalid tool arguments: {e}"
+                messages.append({"role": "tool","tool_call_id": call.id,"content": output,})
+                continue
+            
+            # PreToolUse：返回非 None = 拦截，字符串作为拒绝原因回传给模型
+            denied = trigger_hooks("PreToolUse", function_name, args)
+            if denied:
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": denied})
+                continue
+
+            handler = SUB_HANDLERS.get(function_name)
+            if not handler:
+                output = f"Error: unknown tool: {function_name}"
+            else:
+                try:
+                    output = handler(**args)
+                except TypeError as e:
+                    output = f"Error: invalid tool arguments: {e}"
+
+            # PostToolUse：工具执行后（只观察，不拦截）
+            trigger_hooks("PostToolUse", function_name, args, output)
+            print(f"  \033[90m[sub] {function_name}: {str(output)[:100]}\033[0m")
+            messages.append({"role": "tool","tool_call_id": call.id,"content": output,})
+            
+    # Issue 5: fallback if safety limit hit during tool_use
+    result = extract_text(messages[-1]["content"])
+    if not result:
+        # last message is tool_result, look backwards for assistant text
+        for msg in reversed(messages):
+            if msg["role"] == "assistant":
+                result = extract_text(msg["content"])
+                if result:
+                    break
+        if not result:
+            result = "Subagent stopped after 30 turns without final answer."
+    print(f"\033[35m[Subagent done]\033[0m")
+    return result  # only summary, entire message history discarded
+
+# ========================== TOOLS ==========================    
 TOOLS = [
     {
         "type": "function",
@@ -189,9 +265,16 @@ TOOLS = [
             "description": "Create and manage a task list for your current coding session.",
             "parameters": {"type": "object", "properties": {"todos": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["todos"]}
         },
+    },
+    {
+        "type": "function",
+        "function":{
+            "name": "task",
+            "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
+            "input_schema": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]},
+        }
     }
 ]
-
 
 TOOL_HANDLERS = {
     "bash": run_bash, 
@@ -199,8 +282,74 @@ TOOL_HANDLERS = {
     "write_file": run_write,
     "edit_file": run_edit, 
     "glob": run_glob,
-    "todo_write": run_todo_write # 新增执行任务拆分工具
+    "todo_write": run_todo_write, # 新增执行任务拆分工具
+    "task": spawn_subagent
 }
+
+# ========================== SUB_AGENT ==========================
+SUB_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read file contents.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write content to a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace exact text in a file once.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": "Find files matching a glob pattern.",
+            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]},
+        },
+    }
+]
+
+SUB_HANDLERS = {
+    "bash": run_bash, 
+    "read_file": run_read, 
+    "write_file": run_write,
+    "edit_file": run_edit, 
+    "glob": run_glob,
+}
+
+# # Add task tool to parent's tools
+# TOOLS.append(
+#     {
+#         "type": "function",
+#         "function":{
+#             "name": "task",
+#             "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
+#             "input_schema": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]},
+#         }
+#     }
+# )
+# TOOL_HANDLERS["task"] = spawn_subagent
 
 # ========================== PERMISSION ==========================
 # 01 - 直接拒绝

@@ -34,18 +34,95 @@ except ImportError:
 # MODEL = "glm-4.5-flash"
 # MODEL = "glm-4.5"
 
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
-client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
-
 WORKDIR = Path.cwd()
 SKILLS_DIR = WORKDIR / "skills"
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
+MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+CURRENT_TODOS: list[dict] = []
 
-# system prompt
-SYSTEM =(
-    f"You are a coding agent at {WORKDIR}. "
-    "For complex sub-problems, use the task tool to spawn a subagent."
-)
+# ========================== TOOLBOX ==========================
+
+# ========================== SKILL ==========================
+# 1、skill 通过字典映射来减少prompt，原先要将每一个skill的完整流程全放到prompt里，传给AI，每个skill假设2000token，10个就是2万token
+# 2、不管用不用得到都要塞进去
+# 3、为了减少token消耗，也为了节省上下文，现在将skill提取出一个映射，只把key放到prompt里，减少空间占用。需要用的时候，再通过key查询具体的skill内容，再使用
+# 4、假设key只有200token，那就节约了90%的token和空间
+# 5、所以skill的格式：name, description, content
+# 6、所以涉及到的方法：scan_skills 扫描所有的skill, list_skills 输出所有skill（简洁版）, load_skill（大模型决定使用某个skill的时候调用）
+# 7、流程：启动时加载并注入所有skill，到system prompt
+
+# 解析md文件内容，返回一个二元组
+def _parse_frontmatter(text: str) -> tuple[dict, str]:
+    """Parse YAML frontmatter from SKILL.md. Returns (meta, body)."""
+    if not text.startswith("---"):
+        return {}, text
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return {}, text
+    try:
+        # md格式：
+        '''
+        ---
+        name: apollo-config-reader
+        description: Reads configurations from the Apollo configuration center (dcc.enmonster.com). Use when the user asks to read, view, check, query, or export Apollo config, mentions configuration center (配置中心), config items, namespace, or a specific AppId, or needs to compare configs across services.
+        ---
+
+        # Apollo Configuration Reader
+        正文
+        '''
+        meta = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError:
+        meta = {}
+    return meta, parts[2].strip()
+
+SKILL_REGISTRY: dict[str, dict] = {}
+
+# 读取 skill 路径
+def _scan_skills():
+    """Scan skills/ dir, populate SKILL_REGISTRY with name/description/content."""
+    if not SKILLS_DIR.exists():
+        print("skill dir not exists")
+        return
+    
+    for d in sorted(SKILLS_DIR.iterdir()):
+        if not d.is_dir():
+            continue
+        
+        manifest = d / "SKILL.md"
+        if manifest.exists():
+            raw = manifest.read_text()
+            meta, body = _parse_frontmatter(raw)
+            name = meta.get("name", d.name)
+            desc = meta.get("description", raw.split("\n")[0].lstrip("#").strip())
+            SKILL_REGISTRY[name] = {"name": name, "description": desc, "content": raw}
+
+_scan_skills()
+
+# 列出所有的skill
+def list_skills() -> str:
+    """List all skills (name + one-line description)."""
+    if not SKILL_REGISTRY:
+        return "(no skills found)"
+    return "\n".join(f"- **{s['name']}**: {s['description']}" for s in SKILL_REGISTRY.values())
+
+# 加载 skill
+def build_system() -> str:
+    """Build SYSTEM prompt with skill catalog injected at startup."""
+    catalog = list_skills()
+    return (
+        f"You are a coding agent at {WORKDIR}. "
+        f"Skills available:\n{catalog}\n"
+        "Use load_skill to get full details when needed."
+    )
+    
+SYSTEM = build_system()
+
+# base system prompt -> move to build_system
+# SYSTEM =(
+#     f"You are a coding agent at {WORKDIR}. "
+#     "For complex sub-problems, use the task tool to spawn a subagent."
+# )
 
 SUB_SYSTEM = (
     f"You are a coding agent at {WORKDIR}. "
@@ -155,6 +232,58 @@ def extract_text(content) -> str:
         return str(content)
     return "\n".join(getattr(b, "text", "") for b in content if getattr(b, "type", None) == "text")
 
+# ========================== SUB_AGENT ==========================
+SUB_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read file contents.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write content to a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace exact text in a file once.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": "Find files matching a glob pattern.",
+            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]},
+        },
+    }
+]
+
+SUB_HANDLERS = {
+    "bash": run_bash, 
+    "read_file": run_read, 
+    "write_file": run_write,
+    "edit_file": run_edit, 
+    "glob": run_glob,
+}
+
 def spawn_subagent(description: str) -> str:
     """Spawn a subagent with fresh messages[], return summary only."""
     print(f"\n\033[35m[Subagent spawned]\033[0m")
@@ -216,6 +345,13 @@ def spawn_subagent(description: str) -> str:
     print(f"\033[35m[Subagent done]\033[0m")
     return result  # only summary, entire message history discarded
 
+# 加载技能
+def load_skill(name: str) -> str:
+    skill = SKILL_REGISTRY.get(name)
+    if not skill:
+        return f"Skill not found: {name}"
+    return skill["content"]
+
 # ========================== TOOLS ==========================    
 TOOLS = [
     {
@@ -273,6 +409,14 @@ TOOLS = [
             "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
             "parameters": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]},
         }
+    },
+    {
+        "type": "function",
+        "function":{
+            "name": "load_skill",
+            "description": "Load the full content of a skill by name.",
+            "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+        }
     }
 ]
 
@@ -283,59 +427,8 @@ TOOL_HANDLERS = {
     "edit_file": run_edit, 
     "glob": run_glob,
     "todo_write": run_todo_write, # 新增执行任务拆分工具
-    "task": spawn_subagent
-}
-
-# ========================== SUB_AGENT ==========================
-SUB_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Run a shell command.",
-            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Read file contents.",
-            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Write content to a file.",
-            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Replace exact text in a file once.",
-            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "glob",
-            "description": "Find files matching a glob pattern.",
-            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]},
-        },
-    }
-]
-
-SUB_HANDLERS = {
-    "bash": run_bash, 
-    "read_file": run_read, 
-    "write_file": run_write,
-    "edit_file": run_edit, 
-    "glob": run_glob,
+    "task": spawn_subagent,
+    "load_skill": load_skill,
 }
 
 # # Add task tool to parent's tools
@@ -350,6 +443,24 @@ SUB_HANDLERS = {
 #     }
 # )
 # TOOL_HANDLERS["task"] = spawn_subagent
+
+# ========================== HOOKS ==========================
+HOOKS = {
+    "UserPromptSubmit": [],
+    "PreToolUse": [],
+    "PostToolUse": [],
+    "Stop": []
+}
+
+def register_hook(event: str, callback):
+    HOOKS[event].append(callback)
+
+def trigger_hooks(event: str, *args):
+    for callback in HOOKS[event]:
+        result = callback(*args)
+        if result is not None:
+            return result
+    return None
 
 # ========================== PERMISSION ==========================
 # 01 - 直接拒绝
@@ -372,31 +483,6 @@ PERMISSION_RULES = [
         "message": "Potentially destructive command",
     },
 ]
-
-# 03 - 等待用户输入
-def ask_user(tool_name: str, args: dict, reason: str) -> str:
-    print(f"\n⚠  {reason}")
-    print(f"   Tool: {tool_name}({args})")
-    choice = input("   Allow? [y/N] ").strip().lower()
-    return "allow" if choice in ("y", "yes") else "deny"
-
-# ========================== HOOKS ==========================
-HOOKS = {
-    "UserPromptSubmit": [],
-    "PreToolUse": [],
-    "PostToolUse": [],
-    "Stop": []
-}
-
-def register_hook(event: str, callback):
-    HOOKS[event].append(callback)
-
-def trigger_hooks(event: str, *args):
-    for callback in HOOKS[event]:
-        result = callback(*args)
-        if result is not None:
-            return result
-    return None
 
 def permission_hook(tool_name: str, args: dict):
     if tool_name == "bash":
@@ -451,70 +537,6 @@ register_hook("PreToolUse", permission_hook)
 register_hook("PreToolUse", log_hook)
 register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
-
-# ========================== SKILL ==========================
-# 1、skill 通过字典映射来减少prompt，原先要将每一个skill的完整流程全放到prompt里，传给AI，每个skill假设2000token，10个就是2万token
-# 2、不管用不用得到都要塞进去
-# 3、为了减少token消耗，也为了节省上下文，现在将skill提取出一个映射，只把key放到prompt里，减少空间占用。需要用的时候，再通过key查询具体的skill内容，再使用
-# 4、假设key只有200token，那就节约了90%的token和空间
-# 5、所以skill的格式：name, description, content
-# 6、所以涉及到的方法：scan_skills 扫描所有的skill, list_skills 输出所有skill（简洁版）, load_skill（大模型决定使用某个skill的时候调用）
-# 7、流程：启动时加载并注入所有skill，到system prompt
-
-SKILL_REGISTRY: dict[str, dict] = {}
-
-# 解析md文件内容，返回一个二元组
-def _parse_frontmatter(text: str) -> tuple[dict, str]:
-    """Parse YAML frontmatter from SKILL.md. Returns (meta, body)."""
-    if not text.startswith("---"):
-        return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}, text
-    try:
-        # md格式：
-        '''
-        ---
-        name: apollo-config-reader
-        description: Reads configurations from the Apollo configuration center (dcc.enmonster.com). Use when the user asks to read, view, check, query, or export Apollo config, mentions configuration center (配置中心), config items, namespace, or a specific AppId, or needs to compare configs across services.
-        ---
-
-        # Apollo Configuration Reader
-        正文
-        '''
-        meta = yaml.safe_load(parts[1]) or {}
-    except yaml.YAMLError:
-        meta = {}
-    return meta, parts[2].strip()
-
-def _scan_skills():
-    if not SKILLS_DIR.exists():
-        # 没有skill
-        return
-    
-    # 遍历加载所有skill文件
-    for d in sorted(SKILLS_DIR.iterdir()):
-        if not d.is_dir():
-            continue
-        manifest = d / "SKILL.md"
-        if manifest.exists():
-            raw = manifest.read_text()
-            # 加载skill md文件，描述文件
-            meta, body = _parse_frontmatter(raw)
-            name = meta.get("name", d.name)
-            desc = meta.get("description", raw.split("\n")[0].lstrip("#").strip())
-            # 注入skill表里
-            SKILL_REGISTRY[name] = {"name": name, "description": desc, "content": raw}
-
-_scan_skills()
-
-# 列出所有的skill
-def list_skills() -> str:
-    """List all skills (name + one-line description)."""
-    if not SKILL_REGISTRY:
-        return "(no skills found)"
-    return "\n".join(f"- **{s['name']}**: {s['description']}" for s in SKILL_REGISTRY.values())
-
 
 # ========================== Agent Loop ==========================
 def agent_loop(messages):

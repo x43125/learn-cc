@@ -228,7 +228,6 @@ def run_todo_write(todos: list) -> str:
     print("\n".join(lines))
     return f"Updated {len(CURRENT_TODOS)} tasks"
 
-
 def extract_text(content) -> str:
     """Extract text from message content blocks."""
     if not isinstance(content, list):
@@ -387,7 +386,7 @@ def _is_tool_result_message(msg):
 #   比如粗暴地设置一个数量50 轮，超过50轮对话的，则将除「前3条和后47条」都删掉
 def snip_compact(messages, max_messages = 50):
     if len(messages) <= max_messages:
-        return
+        return messages
     
     # 删掉第 4 和第倒数第 47 条之间的数据
     head_end, tail_start = 3, len(messages) - (max_messages - 3)
@@ -402,7 +401,6 @@ def snip_compact(messages, max_messages = 50):
     return messages[:head_end] + [placeholder] + messages[tail_start:]
     
 # 2、旧工具结果用占位符替换 micro_compact
-
 def collect_tool_results(messages):
     blocks = []
     for mi, msg in enumerate(messages):
@@ -463,6 +461,7 @@ def write_transcript(messages):
     with path.open("w") as f:
         for msg in messages: f.write(json.dumps(msg, default=str) + "\n")
     return path
+
 def summarize_history(messages):
     conversation = json.dumps(messages, default=str)[:80000]
     prompt = ("Summarize this coding-agent conversation so work can continue.\n"
@@ -472,13 +471,12 @@ def summarize_history(messages):
     return "\n".join(
         getattr(block, "text", "")
         for block in response.choices[0].message
-        if getattr(block, "type", None) == "text").strip() or "(empty summary)"
+            if getattr(block, "type", None) == "text").strip() or "(empty summary)"
 
 def compact_history(messages):
     transcript_path = write_transcript(messages)  # 先保存完整对话
     summary = summarize_history(messages)          # LLM 生成摘要
-    return [{"role": "user",  # 返回替换后的聊天记录
-            "content": f"[Compacted]\n\n{summary}"}]
+    return [{"role": "user", "content": f"[Compacted]\n\n{summary}"}]  # 返回替换后的聊天记录
 
 def reactive_compact(messages):
     transcript = write_transcript(messages)
@@ -555,14 +553,6 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
         }
     },
-    {
-        "type": "function",
-        "function":{
-            "name": "compact",
-            "description": "Compact the history message.",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }
-    }
 ]
 
 TOOL_HANDLERS = {
@@ -574,7 +564,6 @@ TOOL_HANDLERS = {
     "todo_write": run_todo_write, # 新增执行任务拆分工具
     "task": spawn_subagent,
     "load_skill": load_skill,
-    "compact": compact_history,
 }
 
 # ========================== HOOKS ==========================
@@ -685,7 +674,7 @@ def agent_loop(messages):
         messages[:] = snip_compact(messages)
         messages[:] = micro_compact(messages)
         # 还是不够的话，则调大模型压缩
-        if estimate_size(messages) <= CONTEXT_LIMIT:
+        if estimate_size(messages) > CONTEXT_LIMIT:
             messages[:] = compact_history(messages)
         
         if rounds_since_todo >= 3 and messages:
@@ -760,7 +749,7 @@ def agent_loop(messages):
                 "content": output,
             })
             
-            # 挪到handler里
+            # # 挪到handler里
             if function_name == "compact":
                 messages[:] = compact_history(messages)
                 messages.append({"role": "user", "content": "Compacted. History summarized."})

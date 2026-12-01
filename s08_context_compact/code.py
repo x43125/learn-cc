@@ -11,7 +11,7 @@
 # 5、把结果作为新的消息追加，回到第 2 步
 
 
-import os,subprocess,json,ast,yaml
+import os,subprocess,json,ast,yaml,time
 from zai import ZhipuAiClient
 from pathlib import Path
 
@@ -36,6 +36,8 @@ except ImportError:
 
 WORKDIR = Path.cwd()
 SKILLS_DIR = WORKDIR / "skills"
+TRANSCRIPT_DIR = WORKDIR / ".transcripts"
+TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
 MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
@@ -226,6 +228,7 @@ def run_todo_write(todos: list) -> str:
     print("\n".join(lines))
     return f"Updated {len(CURRENT_TODOS)} tasks"
 
+
 def extract_text(content) -> str:
     """Extract text from message content blocks."""
     if not isinstance(content, list):
@@ -352,6 +355,140 @@ def load_skill(name: str) -> str:
         return f"Skill not found: {name}"
     return skill["content"]
 
+
+# ========================== Context compact ==========================
+CONTEXT_LIMIT = 50000
+KEEP_RECENT = 3
+PERSIST_THRESHOLD = 30000
+
+def estimate_size(msgs): return len(str(msgs))
+
+def _block_type(block):
+    return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+
+def _message_has_tool_use(msg):
+    if msg.get("role") != "assistant":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(_block_type(block) == "tool_use" for block in content)
+
+def _is_tool_result_message(msg):
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(block, dict) and block.get("type") == "tool_result"
+            for block in content)
+
+# 1、上下文直接裁剪 snip_compact 
+#   比如粗暴地设置一个数量50 轮，超过50轮对话的，则将除「前3条和后47条」都删掉
+def snip_compact(messages, max_messages = 50):
+    if len(messages) <= max_messages:
+        return
+    
+    # 删掉第 4 和第倒数第 47 条之间的数据
+    head_end, tail_start = 3, len(messages) - (max_messages - 3)
+    # 不能吧 too_use和 tool_result拆开
+    if _message_has_tool_use(messages[head_end - 1]):
+        while head_end < len(messages) and _is_tool_result_message(messages[head_end]):
+            head_end += 1
+    if _is_tool_result_message(messages[tail_start]) and _message_has_tool_use(messages[tail_start - 1]):
+        tail_start -= 1
+    snipped = tail_start - head_end
+    placeholder = {"role": "user", "content": f"[snipped {snipped} messages from conversation middle]"}
+    return messages[:head_end] + [placeholder] + messages[tail_start:]
+    
+# 2、旧工具结果用占位符替换 micro_compact
+
+def collect_tool_results(messages):
+    blocks = []
+    for mi, msg in enumerate(messages):
+        if msg.get("role") != "user" or not isinstance(msg.get("content"), list): continue
+        for bi, block in enumerate(msg["content"]):
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                blocks.append((mi, bi, block))
+    return blocks
+
+def micro_compact(messages):
+    # 提取消息里所有工具结果
+    tool_results = collect_tool_results(messages)
+    # 保留最近 几条
+    if len(tool_results) <= KEEP_RECENT:
+        return messages
+
+    for _, _, block in tool_results[:-KEEP_RECENT]:
+        if len(block.get("content", "")) > 120:
+            # 替换内容长度大于 120 的数据
+            block["content"] = "[Earlier tool result compacted. Re-run if needed.]"
+    return messages
+
+# 3、大的结果落盘 tool_result_budget
+def persist_large_output(tool_use_id, output):
+    if len(output) <= PERSIST_THRESHOLD: return output
+    TOOL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = TOOL_RESULTS_DIR / f"{tool_use_id}.txt"
+    if not path.exists(): path.write_text(output)
+    return f"<persisted-output>\nFull output: {path}\nPreview:\n{output[:2000]}\n</persisted-output>"
+
+def tool_result_budget(messages, max_bytes=200_00):
+    last = messages[-1] if messages else None
+    if not last or last.get("role") != "user" or not isinstance(last.get("content"), list): return messages
+    blocks = [(i, b) for i, b in enumerate(last["content"]) if isinstance(b, dict) and b.get("type") == "tool_result"]
+    total = sum(len(str(b.get("content", ""))) for _, b in blocks)
+    if total <= max_bytes: return messages
+    ranked = sorted(blocks, key=lambda p: len(str(p[1].get("content", ""))), reverse=True)
+    for _, block in ranked:
+        if total <= max_bytes: break
+        content = str(block.get("content", ""))
+        if len(content) <= PERSIST_THRESHOLD: continue
+        tid = block.get("tool_use_id", "unknown")
+        block["content"] = persist_large_output(tid, content)
+        total = sum(len(str(b.get("content", ""))) for _, b in blocks)
+    return messages
+
+# 4、LLM 摘要
+# 当前三部做完后，可能在长时间工作之后，上下文依然可能超出限制，这个时候就需要通过大模型总结来压缩聊天记录
+# 4.1 保存transcript：将完整历史对话保存起来
+# 4.2 LLM 生成摘要
+# 4.3 替换消息列表
+
+# 熔断器：连续失败 3 次后停止重试，防止死循环浪费 API 调用。
+
+def write_transcript(messages):
+    TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+    path = TRANSCRIPT_DIR / f"transcript_{int(time.time())}.jsonl"
+    with path.open("w") as f:
+        for msg in messages: f.write(json.dumps(msg, default=str) + "\n")
+    return path
+def summarize_history(messages):
+    conversation = json.dumps(messages, default=str)[:80000]
+    prompt = ("Summarize this coding-agent conversation so work can continue.\n"
+            "Preserve: 1. current goal, 2. key findings/decisions, 3. files read/changed, "
+            "4. remaining work, 5. user constraints.\nBe compact but concrete.\n\n" + conversation)
+    response = client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": prompt}], tools=TOOLS, tool_choice="auto")
+    return "\n".join(
+        getattr(block, "text", "")
+        for block in response.choices[0].message
+        if getattr(block, "type", None) == "text").strip() or "(empty summary)"
+
+def compact_history(messages):
+    transcript_path = write_transcript(messages)  # 先保存完整对话
+    summary = summarize_history(messages)          # LLM 生成摘要
+    return [{"role": "user",  # 返回替换后的聊天记录
+            "content": f"[Compacted]\n\n{summary}"}]
+
+def reactive_compact(messages):
+    transcript = write_transcript(messages)
+    summary = summarize_history(messages)
+    tail_start = max(0, len(messages) - 5)
+    if _is_tool_result_message(messages[tail_start]) and _message_has_tool_use(messages[tail_start - 1]):
+        tail_start -= 1
+    return [{"role": "user",
+             "content": f"[Reactive compact]\n\n{summary}"}, *messages[tail_start:]]
+
 # ========================== TOOLS ==========================    
 TOOLS = [
     {
@@ -417,6 +554,14 @@ TOOLS = [
             "description": "Load the full content of a skill by name.",
             "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
         }
+    },
+    {
+        "type": "function",
+        "function":{
+            "name": "compact",
+            "description": "Compact the history message.",
+            "parameters": {"type": "object", "properties": {}, "required": []}
+        }
     }
 ]
 
@@ -429,20 +574,8 @@ TOOL_HANDLERS = {
     "todo_write": run_todo_write, # 新增执行任务拆分工具
     "task": spawn_subagent,
     "load_skill": load_skill,
+    "compact": compact_history,
 }
-
-# # Add task tool to parent's tools
-# TOOLS.append(
-#     {
-#         "type": "function",
-#         "function":{
-#             "name": "task",
-#             "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
-#             "input_schema": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]},
-#         }
-#     }
-# )
-# TOOL_HANDLERS["task"] = spawn_subagent
 
 # ========================== HOOKS ==========================
 HOOKS = {
@@ -539,22 +672,38 @@ register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
 # ========================== Agent Loop ==========================
+MAX_REACTIVE_RETRIES = 1  # retry limit for reactive compact
 def agent_loop(messages):
     global rounds_since_todo
     rounds_since_todo = 0
+    reactive_retries = 0
+
     while True:
+        # 开始前先执行四个预处理器
+        # 顺序：budget 先跑，确保大内容落盘后再做占位和裁剪
+        messages[:] = tool_result_budget(messages)
+        messages[:] = snip_compact(messages)
+        messages[:] = micro_compact(messages)
+        # 还是不够的话，则调大模型压缩
+        if estimate_size(messages) <= CONTEXT_LIMIT:
+            messages[:] = compact_history(messages)
+        
         if rounds_since_todo >= 3 and messages:
             messages.append({"role": "user", "content": "<reminder>Update your todos.</reminder>"})
             rounds_since_todo = 0
         
         # 将消息组发给大模型，得到大模型的返回内容
-        response = client.chat.completions.create(
-                    model = MODEL, 
-                    messages = messages,
-                    tools=TOOLS, 
-                    tool_choice="auto"
-                )
-
+        try:
+            response = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS, tool_choice="auto")
+            reactive_retries = 0
+        except Exception as e:
+            if ("prompt_too_long" in str(e).lower() or "too many tokens" in str(e).lower()) and reactive_retries < MAX_REACTIVE_RETRIES:
+                print("[reactive compact]")
+                messages[:] = reactive_compact(messages)
+                reactive_retries += 1
+                continue
+            raise
+            
         # 将大模型返回的内容，加到消息组，用于下一次发给大模型
         # 必须保留 tool_calls 字段，否则后面回传工具结果时协议对不上
         msg = response.choices[0].message
@@ -610,8 +759,14 @@ def agent_loop(messages):
                 "tool_call_id": call.id,
                 "content": output,
             })
-        
-        
+            
+            # 挪到handler里
+            if function_name == "compact":
+                messages[:] = compact_history(messages)
+                messages.append({"role": "user", "content": "Compacted. History summarized."})
+                break  # 结束当前 turn，用压缩后的上下文开始新一轮
+
+
 # ========================== MAIN ==========================
 if __name__ == "__main__":
     print("s08: Hooks — extension logic on hooks, loop stays clean")

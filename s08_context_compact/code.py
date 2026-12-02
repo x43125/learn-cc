@@ -32,13 +32,9 @@ SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
 # ollama
-# OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-# MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
-# client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
-
-# zhipu
-client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
-MODEL = "glm-4.5-flash"
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
+MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
 
 CURRENT_TODOS: list[dict] = []
 
@@ -355,7 +351,9 @@ def load_skill(name: str) -> str:
 
 
 # ========================== Context compact ==========================
-CONTEXT_LIMIT = 50000
+# gemma4:e4b 默认 num_ctx=4096 token，约 1.2 万字符就爆上下文；
+# 8000 字符（≈2.5k token）给 system+工具定义+回复留余量
+CONTEXT_LIMIT = 8000
 KEEP_RECENT = 3
 PERSIST_THRESHOLD = 30000
 
@@ -377,7 +375,7 @@ def _is_tool_result_message(msg):
 
 # 1、上下文直接裁剪 snip_compact 
 #   比如粗暴地设置一个数量50 轮，超过50轮对话的，则将除「前3条和后47条」都删掉
-def snip_compact(messages, max_messages = 4):
+def snip_compact(messages, max_messages = 5):
     print(len(messages), max_messages)
     if len(messages) <= max_messages:
         return messages
@@ -394,10 +392,12 @@ def snip_compact(messages, max_messages = 4):
     # 边界保护可能把 head_end 推过 tail_start；此时无消息可裁，原样返回，
     # 否则会插入负数占位符并重复保留 tool 结果。
     if snipped <= 0:
+        print("1:", messages)
         return messages
     placeholder = {"role": "user", "content": f"[snipped {snipped} messages from conversation middle]"}
     messages[:] = messages[:head_end] + [placeholder] + messages[tail_start:]
-    print(messages)
+
+    print("2:", messages)
     return messages
     
 # 2、旧工具结果用占位符替换 micro_compact

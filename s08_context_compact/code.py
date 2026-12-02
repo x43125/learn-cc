@@ -26,21 +26,20 @@ try:
 except ImportError:
     pass
 
-# 声明 大模型client
-# client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
-
-# 模型选择
-# MODEL = os.environ["ZHIPU_MODEL_ID"]
-# MODEL = "glm-4.5-flash"
-# MODEL = "glm-4.5"
 
 WORKDIR = Path.cwd()
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
-MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+# ollama
+# OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+# MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+# client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
+
+# zhipu
+client = ZhipuAiClient(api_key=os.environ["ZHIPU_API_KEY"])
+MODEL = "glm-4.5-flash"
+
 CURRENT_TODOS: list[dict] = []
 
 # ========================== TOOLBOX ==========================
@@ -362,29 +361,24 @@ PERSIST_THRESHOLD = 30000
 
 def estimate_size(msgs): return len(str(msgs))
 
-def _block_type(block):
-    return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-
+# 注意：本文件走 ZhipuAiClient 的 OpenAI 兼容协议，消息形态是：
+#   assistant: {"role": "assistant", "content": ..., "tool_calls": [{"id", "function", ...}]}
+#   tool 结果: {"role": "tool", "tool_call_id": ..., "content": ...}
+# 不要混用 Anthropic 的 content blocks（type == "tool_use" / "tool_result"）。
 def _message_has_tool_use(msg):
+    """assistant 消息是否携带 tool_calls（model_dump(exclude_none=True) 会去掉空值）"""
     if msg.get("role") != "assistant":
         return False
-    content = msg.get("content")
-    if not isinstance(content, list):
-        return False
-    return any(_block_type(block) == "tool_use" for block in content)
+    return bool(msg.get("tool_calls"))
 
 def _is_tool_result_message(msg):
-    if msg.get("role") != "user":
-        return False
-    content = msg.get("content")
-    if not isinstance(content, list):
-        return False
-    return any(isinstance(block, dict) and block.get("type") == "tool_result"
-            for block in content)
+    """工具结果是独立的 role='tool' 消息，不是 user 消息里的 content block"""
+    return msg.get("role") == "tool"
 
 # 1、上下文直接裁剪 snip_compact 
 #   比如粗暴地设置一个数量50 轮，超过50轮对话的，则将除「前3条和后47条」都删掉
-def snip_compact(messages, max_messages = 50):
+def snip_compact(messages, max_messages = 4):
+    print(len(messages), max_messages)
     if len(messages) <= max_messages:
         return messages
     
@@ -397,30 +391,32 @@ def snip_compact(messages, max_messages = 50):
     if _is_tool_result_message(messages[tail_start]) and _message_has_tool_use(messages[tail_start - 1]):
         tail_start -= 1
     snipped = tail_start - head_end
+    # 边界保护可能把 head_end 推过 tail_start；此时无消息可裁，原样返回，
+    # 否则会插入负数占位符并重复保留 tool 结果。
+    if snipped <= 0:
+        return messages
     placeholder = {"role": "user", "content": f"[snipped {snipped} messages from conversation middle]"}
-    return messages[:head_end] + [placeholder] + messages[tail_start:]
+    messages[:] = messages[:head_end] + [placeholder] + messages[tail_start:]
+    print(messages)
+    return messages
     
 # 2、旧工具结果用占位符替换 micro_compact
 def collect_tool_results(messages):
-    blocks = []
-    for mi, msg in enumerate(messages):
-        if msg.get("role") != "user" or not isinstance(msg.get("content"), list): continue
-        for bi, block in enumerate(msg["content"]):
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                blocks.append((mi, bi, block))
-    return blocks
+    """收集所有工具结果。OpenAI 格式下每条 role='tool' 消息就是一个结果。"""
+    return [msg for msg in messages if msg.get("role") == "tool"]
 
 def micro_compact(messages):
-    # 提取消息里所有工具结果
+    # 提取消息里所有工具结果（独立 role='tool' 消息）
     tool_results = collect_tool_results(messages)
-    # 保留最近 几条
+    # 保留最近几条
     if len(tool_results) <= KEEP_RECENT:
         return messages
 
-    for _, _, block in tool_results[:-KEEP_RECENT]:
-        if len(block.get("content", "")) > 120:
-            # 替换内容长度大于 120 的数据
-            block["content"] = "[Earlier tool result compacted. Re-run if needed.]"
+    for msg in tool_results[:-KEEP_RECENT]:
+        content = msg.get("content", "")
+        if isinstance(content, str) and len(content) > 120:
+            # 只缩小 content，不能删消息——每个 tool_call_id 都要有对应结果
+            msg["content"] = "[Earlier tool result compacted. Re-run if needed.]"
     return messages
 
 # 3、大的结果落盘 tool_result_budget
@@ -432,19 +428,25 @@ def persist_large_output(tool_use_id, output):
     return f"<persisted-output>\nFull output: {path}\nPreview:\n{output[:2000]}\n</persisted-output>"
 
 def tool_result_budget(messages, max_bytes=200_00):
-    last = messages[-1] if messages else None
-    if not last or last.get("role") != "user" or not isinstance(last.get("content"), list): return messages
-    blocks = [(i, b) for i, b in enumerate(last["content"]) if isinstance(b, dict) and b.get("type") == "tool_result"]
-    total = sum(len(str(b.get("content", ""))) for _, b in blocks)
+    # OpenAI 格式：工具结果是消息列表末尾连续的 role='tool' 消息，
+    # 每条带 tool_call_id。只能替换 content，不能删消息，否则协议对不上。
+    tail = []
+    for msg in reversed(messages):
+        if msg.get("role") == "tool":
+            tail.append(msg)
+        else:
+            break
+    if not tail: return messages
+    total = sum(len(str(m.get("content", ""))) for m in tail)
     if total <= max_bytes: return messages
-    ranked = sorted(blocks, key=lambda p: len(str(p[1].get("content", ""))), reverse=True)
-    for _, block in ranked:
+    ranked = sorted(tail, key=lambda m: len(str(m.get("content", ""))), reverse=True)
+    for msg in ranked:
         if total <= max_bytes: break
-        content = str(block.get("content", ""))
+        content = str(msg.get("content", ""))
         if len(content) <= PERSIST_THRESHOLD: continue
-        tid = block.get("tool_use_id", "unknown")
-        block["content"] = persist_large_output(tid, content)
-        total = sum(len(str(b.get("content", ""))) for _, b in blocks)
+        tid = msg.get("tool_call_id", "unknown")
+        msg["content"] = persist_large_output(tid, content)
+        total = sum(len(str(m.get("content", ""))) for m in tail)
     return messages
 
 # 4、LLM 摘要
@@ -467,25 +469,42 @@ def summarize_history(messages):
     prompt = ("Summarize this coding-agent conversation so work can continue.\n"
             "Preserve: 1. current goal, 2. key findings/decisions, 3. files read/changed, "
             "4. remaining work, 5. user constraints.\nBe compact but concrete.\n\n" + conversation)
-    response = client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": prompt}], tools=TOOLS, tool_choice="auto")
-    return "\n".join(
-        getattr(block, "text", "")
-        for block in response.choices[0].message
-            if getattr(block, "type", None) == "text").strip() or "(empty summary)"
+    # 摘要只要文本：传 tools + tool_choice="auto" 可能让模型返回 tool_calls 而没有文本
+    response = client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": prompt}])
+    content = response.choices[0].message.content
+    if isinstance(content, str):
+        return content.strip() or "(empty summary)"
+    # 兼容 content 被拆成 blocks 的情况（dict 或 SDK 对象）
+    parts = []
+    for block in (content or []):
+        if isinstance(block, dict):
+            if block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        elif getattr(block, "type", None) == "text":
+            parts.append(getattr(block, "text", ""))
+    return "\n".join(parts).strip() or "(empty summary)"
 
 def compact_history(messages):
-    transcript_path = write_transcript(messages)  # 先保存完整对话
+    write_transcript(messages)                    # 先保存完整对话
     summary = summarize_history(messages)          # LLM 生成摘要
-    return [{"role": "user", "content": f"[Compacted]\n\n{summary}"}]  # 返回替换后的聊天记录
+    # system 里有 skill catalog 和角色约束，压缩后必须保留，否则 agent 不知道自己能做什么
+    system_msgs = [m for m in messages if m.get("role") == "system"]
+    return [*system_msgs, {"role": "user", "content": f"[Compacted]\n\n{summary}"}]
 
 def reactive_compact(messages):
-    transcript = write_transcript(messages)
+    write_transcript(messages)
     summary = summarize_history(messages)
     tail_start = max(0, len(messages) - 5)
-    if _is_tool_result_message(messages[tail_start]) and _message_has_tool_use(messages[tail_start - 1]):
+    # 不能把 tool 结果和它的 assistant tool_calls 切开：
+    # 若切点落在 tool 消息上，一路前退到非 tool 消息（即发起调用的 assistant）。
+    while tail_start > 0 and _is_tool_result_message(messages[tail_start]):
         tail_start -= 1
-    return [{"role": "user",
-             "content": f"[Reactive compact]\n\n{summary}"}, *messages[tail_start:]]
+    # 只保留切点之前的 system，避免和 tail 里的 system 重复
+    system_msgs = [m for i, m in enumerate(messages)
+                   if m.get("role") == "system" and i < tail_start]
+    return [*system_msgs,
+            {"role": "user", "content": f"[Reactive compact]\n\n{summary}"},
+            *messages[tail_start:]]
 
 # ========================== TOOLS ==========================    
 TOOLS = [

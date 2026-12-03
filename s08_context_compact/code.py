@@ -32,9 +32,16 @@ SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
 # ollama
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
-MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+# OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+# client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
+# MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://10.208.205.175:8999/v1")
+# H4000 上的 llama.cpp 对 keep-alive 复用连接有 bug：同一连接第二次 POST 会返回 404 File Not Found。
+# 强制 Connection: close，让每轮 agent loop 走新连接（否则第二轮 tool 结果回传必挂）。
+client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0,
+                       custom_headers={"Connection": "close"})
+MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.8-27b")
 
 CURRENT_TODOS: list[dict] = []
 

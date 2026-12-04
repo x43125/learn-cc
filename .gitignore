@@ -27,3 +27,4 @@ venv/
 
 test_result/
 skills/
+.memory/

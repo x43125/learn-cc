@@ -11,7 +11,7 @@
 # 5、把结果作为新的消息追加，回到第 2 步
 
 
-import os,subprocess,json,ast,yaml,time
+import os,subprocess,json,ast,yaml,time,re
 from zai import ZhipuAiClient
 from pathlib import Path
 
@@ -43,6 +43,17 @@ CURRENT_TODOS: list[dict] = []
 
 # ========================== MEMORY ==========================
 MEMORY_TYPES = ["user", "feedback", "project", "reference"]
+
+# OpenAI 风格的纯文本 LLM 调用（不传 tools，摘要/提取类任务专用）
+# 返回 message.content 字符串；模型可能返回 None（如拒答/截断），统一兜底为空串
+def _llm_text(prompt: str, max_tokens: int) -> str:
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=max_tokens,
+    )
+    content = response.choices[0].message.content
+    return (content or "").strip()
 
 # 写记忆文件
 def write_memory_file(name: str, mem_type: str, description: str, body: str):
@@ -143,12 +154,7 @@ def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
         f"Memory catalog:\n{catalog}"
     )
     try:
-        response = client.messages.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=200,
-        )
-        text = extract_text(response.content).strip()
+        text = _llm_text(prompt, max_tokens=200)
         # Extract JSON array from response
         match = re.search(r'\[.*?\]', text, re.DOTALL)
         if match:
@@ -221,10 +227,7 @@ def extract_memories(messages: list):
         f"Dialogue:\n{dialogue[:4000]}"
     )
     try:
-        response = client.messages.create(
-            model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=800
-        )
-        text = extract_text(response.content).strip()
+        text = _llm_text(prompt, max_tokens=800)
         # Extract JSON array from response
         match = re.search(r'\[.*\]', text, re.DOTALL)
         if not match:
@@ -268,14 +271,15 @@ def consolidate_memories():
         f"{catalog[:16000]}"
     )
     try:
-        response = client.messages.create(
-            model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=3000
-        )
-        text = extract_text(response.content).strip()
+        text = _llm_text(prompt, max_tokens=3000)
         match = re.search(r'\[.*\]', text, re.DOTALL)
         if not match:
             return
         items = json.loads(match.group())
+        # 关键防线：模型返回 [] 或非 list 时直接放弃，
+        # 否则下面的删除逻辑会把所有记忆清空且没有新文件补回
+        if not isinstance(items, list) or not items:
+            return
         # Remove old memory files (keep MEMORY.md)
         for f in MEMORY_DIR.glob("*.md"):
             if f.name != "MEMORY.md":
@@ -633,7 +637,6 @@ def _is_tool_result_message(msg):
 # 1、上下文直接裁剪 snip_compact 
 #   比如粗暴地设置一个数量50 轮，超过50轮对话的，则将除「前3条和后47条」都删掉
 def snip_compact(messages, max_messages = 5):
-    print(len(messages), max_messages)
     if len(messages) <= max_messages:
         return messages
     
@@ -649,12 +652,10 @@ def snip_compact(messages, max_messages = 5):
     # 边界保护可能把 head_end 推过 tail_start；此时无消息可裁，原样返回，
     # 否则会插入负数占位符并重复保留 tool 结果。
     if snipped <= 0:
-        print("1:", messages)
         return messages
     placeholder = {"role": "user", "content": f"[snipped {snipped} messages from conversation middle]"}
     messages[:] = messages[:head_end] + [placeholder] + messages[tail_start:]
 
-    print("2:", messages)
     return messages
     
 # 2、旧工具结果用占位符替换 micro_compact
@@ -937,32 +938,34 @@ register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
 def reload_system(messages):
-    SYSTEM = build_system()
+    # messages[0] 必须是 {"role": "system", "content": ...} 的 dict，
+    # 直接赋字符串会破坏 OpenAI 消息格式导致 API 报错
+    new_system = {"role": "system", "content": build_system()}
     if messages and messages[0].get("role") == "system":
-        messages[0] = SYSTEM
+        messages[0] = new_system
     else:
-        messages.insert(0, SYSTEM)
+        messages.insert(0, new_system)
     return messages
 
 
 # ========================== Agent Loop ==========================
 MAX_REACTIVE_RETRIES = 1  # retry limit for reactive compact
 def agent_loop(messages):
-    reactive_retries = 0
     # s09: inject relevant memory content into the current user turn
     memories_content = load_memories(messages)
     memory_turn = len(messages) - 1 if messages and isinstance(messages[-1].get("content"), str) else None
 
     # 更新SYSTEM
     reload_system(messages)
-    
+
     global rounds_since_todo
     rounds_since_todo = 0
     reactive_retries = 0
 
     while True:
-        pre_compress = [m if isinstance(m, dict) else {"role": m.get("role",""),
-            "content": str(m.get("content",""))} for m in messages]
+        # 深拷贝快照：后面 micro_compact 会原地改 tool 结果的 content，
+        # 浅拷贝（直接引用 dict）会让 extract_memories 拿到已被压缩的内容
+        pre_compress = [json.loads(json.dumps(m, default=str)) if isinstance(m, dict) else m for m in messages]
         
         # 开始前先执行四个预处理器
         # 顺序：budget 先跑，确保大内容落盘后再做占位和裁剪
@@ -988,8 +991,9 @@ def agent_loop(messages):
                     **messages[memory_turn],
                     "content": memories_content + "\n\n" + messages[memory_turn]["content"],
                 }
-                
-            response = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS, tool_choice="auto")
+            # 必须发 request_messages（含注入记忆的副本），
+            # 原代码发的是 messages，注入逻辑等于没生效
+            response = client.chat.completions.create(model=MODEL, messages=request_messages, tools=TOOLS, tool_choice="auto")
             reactive_retries = 0
         except Exception as e:
             if ("prompt_too_long" in str(e).lower() or "too many tokens" in str(e).lower()) and reactive_retries < MAX_REACTIVE_RETRIES:

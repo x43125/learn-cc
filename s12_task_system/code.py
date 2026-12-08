@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-s11: Error Recovery — retry / escalate / fallback / reactive compact.
-Run:  python s11_error_recovery/code.py
+s12: Task System — persistent tasks with dependencies (blockedBy/claim/complete).
+Run:  python s12_task_system/code.py
 Need: pip install zai-sdk python-dotenv (local Ollama via OpenAI-compatible endpoint)
-Changes from s10:
-    - with_retry: exponential backoff for 429 / 529 (overloaded)
-    - 529 x N -> switch to FALLBACK_MODEL
-    - finish_reason == "length" -> escalate max_tokens, then continuation prompts
-    - is_prompt_too_long_error -> reactive_compact (once), then give up
-    - OpenAI style: finish_reason, msg.model_dump, role:"tool" messages
+Changes from s11:
+    - Task dataclass persisted as .tasks/task_*.json
+    - blockedBy dependency gate: claim only when all deps are completed
+    - 5 new tools (create/list/get/claim/complete), OpenAI style schemas
+    - All tool schemas use type/function/parameters; tool results are role:"tool"
 """
 import os, subprocess, json, random, time
 from pathlib import Path
@@ -280,34 +279,37 @@ TOOLS = [
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["path", "content"]}}},
     
-     {"name": "create_task",
-     "description": "Create a new task with optional blockedBy dependencies.",
-     "input_schema": {"type": "object",
-                      "properties": {
-                          "subject": {"type": "string"},
-                          "description": {"type": "string"},
-                          "blockedBy": {"type": "array",
-                                        "items": {"type": "string"}}},
-                      "required": ["subject"]}},
-    {"name": "list_tasks",
-     "description": "List all tasks with status, owner, and dependencies.",
-     "input_schema": {"type": "object", "properties": {},
-                      "required": []}},
-    {"name": "get_task",
-     "description": "Get full details of a specific task by ID.",
-     "input_schema": {"type": "object",
-                      "properties": {"task_id": {"type": "string"}},
-                      "required": ["task_id"]}},
-    {"name": "claim_task",
-     "description": "Claim a pending task. Sets owner, changes status to in_progress.",
-     "input_schema": {"type": "object",
-                      "properties": {"task_id": {"type": "string"}},
-                      "required": ["task_id"]}},
-    {"name": "complete_task",
-     "description": "Complete an in-progress task. Reports unblocked downstream tasks.",
-     "input_schema": {"type": "object",
-                      "properties": {"task_id": {"type": "string"}},
-                      "required": ["task_id"]}},
+    {"type": "function", "function": {
+        "name": "create_task",
+        "description": "Create a new task with optional blockedBy dependencies.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "subject": {"type": "string"},
+                           "description": {"type": "string"},
+                           "blockedBy": {"type": "array", "items": {"type": "string"}}},
+                       "required": ["subject"]}}},
+    {"type": "function", "function": {
+        "name": "list_tasks",
+        "description": "List all tasks with status, owner, and dependencies.",
+        "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "get_task",
+        "description": "Get full details of a specific task by ID.",
+        "parameters": {"type": "object",
+                       "properties": {"task_id": {"type": "string"}},
+                       "required": ["task_id"]}}},
+    {"type": "function", "function": {
+        "name": "claim_task",
+        "description": "Claim a pending task. Sets owner, changes status to in_progress.",
+        "parameters": {"type": "object",
+                       "properties": {"task_id": {"type": "string"}},
+                       "required": ["task_id"]}}},
+    {"type": "function", "function": {
+        "name": "complete_task",
+        "description": "Complete an in-progress task. Reports unblocked downstream tasks.",
+        "parameters": {"type": "object",
+                       "properties": {"task_id": {"type": "string"}},
+                       "required": ["task_id"]}}},
 ]
 
 TOOL_HANDLERS = {
@@ -333,9 +335,8 @@ def update_context(context: dict, messages: list) -> dict:
 
 # ── Agent Loop ──
 def agent_loop(messages: list, context: dict):
-    """Main loop with error recovery — uses assembled system prompt."""
+    """Main loop — uses assembled system prompt, OpenAI style tool protocol."""
     system = get_system_prompt(context)
-
 
     while True:
         request_messages = [{"role": "system", "content": system}] + messages
@@ -344,30 +345,37 @@ def agent_loop(messages: list, context: dict):
                                 tools=TOOLS, tool_choice="auto", max_tokens=DEFAULT_MAX_TOKENS)
         except Exception as e:
             messages.append({
-                "role": "assistant", 
-                "content": [{"type": "text", "text": f"[Error] {type(e).__name__}: {e}"}]})
+                "role": "assistant",
+                "content": f"[Error] {type(e).__name__}: {e}"})
             return
-        
+
         msg = response.choices[0].message
+        # 必须先回存 assistant（含 tool_calls），否则 tool 消息没有对应声明，直接 400
+        messages.append(msg.model_dump(exclude_none=True))
         if not msg.tool_calls:
             return
-        
+
         for call in msg.tool_calls:
             function_name = call.function.name
             print(f"\033[36m> {function_name}\033[0m")
             handler = TOOL_HANDLERS.get(function_name)
-            args = json.loads(call.function.arguments)
-            output = handler(**args) if handler else f"Unknown: {function_name}"
+            try:
+                # 无参工具（list_tasks）模型可能返回 ""，按 {} 处理
+                raw = call.function.arguments or "{}"
+                args = json.loads(raw)
+                output = handler(**args) if handler else f"Unknown: {function_name}"
+            except (json.JSONDecodeError, TypeError) as e:
+                output = f"Error: invalid tool arguments: {e}"
             print(str(output)[:300])
             messages.append({
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": output,
-                        })
-            
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": str(output),
+            })
+
         context = update_context(context, messages)
         system = get_system_prompt(context)
-        
+
 
 if __name__ == "__main__":
     print("s12: task system")
@@ -384,7 +392,6 @@ if __name__ == "__main__":
         history.append({"role": "user", "content": query})
         agent_loop(history, context)
         context = update_context(context, history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text":
-                print(block.text)
+        # assistant content 现在是纯字符串
+        print(history[-1]["content"])
         print()

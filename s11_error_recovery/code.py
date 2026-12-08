@@ -100,7 +100,7 @@ def safe_path(p: str) -> Path:
 def run_bash(command: str) -> str:
     try:
         r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
@@ -187,7 +187,7 @@ def with_retry(fn, state: RecoveryState):
             if "ratelimit" in name.lower() or status == 429 or "429" in msg:
                 delay = retry_delay(attempt)
                 print(f"  \033[33m[429 rate limit] retry {attempt+1}/{MAX_RETRIES},"
-                      f" wait {delay:.1f}s\033[0m")
+                        f" wait {delay:.1f}s\033[0m")
                 time.sleep(delay)
                 continue
             # 529 overloaded -> exponential backoff + fallback model
@@ -198,14 +198,14 @@ def with_retry(fn, state: RecoveryState):
                         state.current_model = FALLBACK_MODEL
                         state.consecutive_529 = 0
                         print(f"  \033[31m[529 x{MAX_CONSECUTIVE_529}]"
-                              f" switching to {FALLBACK_MODEL}\033[0m")
+                                f" switching to {FALLBACK_MODEL}\033[0m")
                     else:
                         state.consecutive_529 = 0
                         print(f"  \033[31m[529 x{MAX_CONSECUTIVE_529}]"
-                              f" no FALLBACK_MODEL_ID configured, continuing retry\033[0m")
+                                f" no FALLBACK_MODEL_ID configured, continuing retry\033[0m")
                 delay = retry_delay(attempt)
                 print(f"  \033[33m[529 overloaded] retry {attempt+1}/{MAX_RETRIES},"
-                      f" wait {delay:.1f}s\033[0m")
+                        f" wait {delay:.1f}s\033[0m")
                 time.sleep(delay)
                 continue
             # Not transient -> re-raise for outer try/except
@@ -231,7 +231,7 @@ def reactive_compact(messages: list) -> list:
     while tail and tail[0].get("role") == "tool":
         tail = tail[1:]
     return [{"role": "user",
-             "content": "[Reactive compact] Earlier conversation trimmed. "
+                "content": "[Reactive compact] Earlier conversation trimmed. "
                         "Continue from where you left off."}, *tail]
 
 
@@ -259,13 +259,13 @@ def agent_loop(messages: list, context: dict):
                     continue
                 print("  \033[31m[unrecoverable] still too long after compact\033[0m")
                 messages.append({"role": "assistant",
-                                 "content": "[Error] Context too large, cannot continue."})
+                                    "content": "[Error] Context too large, cannot continue."})
                 return
             # Unrecoverable
             name = type(e).__name__
             print(f"  \033[31m[unrecoverable] {name}: {str(e)[:100]}\033[0m")
             messages.append({"role": "assistant",
-                             "content": f"[Error] {name}: {str(e)[:200]}"})
+                                "content": f"[Error] {name}: {str(e)[:200]}"})
             return
 
         choice = response.choices[0]
@@ -279,7 +279,7 @@ def agent_loop(messages: list, context: dict):
                 max_tokens = ESCALATED_MAX_TOKENS
                 state.has_escalated = True
                 print(f"  \033[33m[max_tokens] escalating"
-                      f" {DEFAULT_MAX_TOKENS} -> {ESCALATED_MAX_TOKENS}\033[0m")
+                        f" {DEFAULT_MAX_TOKENS} -> {ESCALATED_MAX_TOKENS}\033[0m")
                 continue
             # Escalated yet still truncated: save truncated output + continuation prompt
             messages.append(msg.model_dump(exclude_none=True))
@@ -287,7 +287,7 @@ def agent_loop(messages: list, context: dict):
                 messages.append({"role": "user", "content": CONTINUATION_PROMPT})
                 state.recovery_count += 1
                 print(f"  \033[33m[max_tokens] continuation"
-                      f" {state.recovery_count}/{MAX_RECOVERY_RETRIES}\033[0m")
+                        f" {state.recovery_count}/{MAX_RECOVERY_RETRIES}\033[0m")
                 continue
             print("  \033[31m[max_tokens] recovery limit reached\033[0m")
             return

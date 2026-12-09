@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-s12: Task System — persistent tasks with dependencies (blockedBy/claim/complete).
-Run:  python s12_task_system/code.py
+s13: Background Tasks — dispatch slow tools to daemon threads.
+Run:  python s13_background_tasks/code.py
 Need: pip install zai-sdk python-dotenv (local Ollama via OpenAI-compatible endpoint)
-Changes from s11:
-    - Task dataclass persisted as .tasks/task_*.json
-    - blockedBy dependency gate: claim only when all deps are completed
-    - 5 new tools (create/list/get/claim/complete), OpenAI style schemas
-    - All tool schemas use type/function/parameters; tool results are role:"tool"
+Changes from s12:
+    - bash tool gains optional run_in_background flag (model-controlled)
+    - is_slow_operation heuristic (install/build/test/deploy/...) as fallback
+    - completed background results injected as <task_notification> user messages
+    - OpenAI style throughout: tool_name + args dict, role:"tool" results
 """
 import os, subprocess, json, random, time, threading
 from pathlib import Path
@@ -260,7 +260,10 @@ TOOLS = [
             "description": "Run a shell command.",
             "parameters": {
                 "type": "object",
-                "properties": {"command": {"type": "string"}},
+                "properties": {
+                    "command": {"type": "string"},
+                    "run_in_background": {"type": "boolean",
+                        "description": "Run in a background daemon thread; result delivered later."}},
                 "required": ["command"]}}},
     {
         "type": "function", 
@@ -349,34 +352,42 @@ def should_run_background(tool_name: str, tool_input: dict) -> bool:
         return True
     return is_slow_operation(tool_name, tool_input)
     
-def execute_tool(block) -> str:
-    """Execute a tool call block, return output."""
-    handler = TOOL_HANDLERS.get(block.name)
-    if handler:
-        return handler(**block.input)
-    return f"Unknown tool: {block.name}"
+def execute_tool(tool_name: str, args: dict) -> str:
+    """Execute a tool by name with a dict of args. OpenAI style (no block object)."""
+    handler = TOOL_HANDLERS.get(tool_name)
+    if not handler:
+        return f"Unknown tool: {tool_name}"
+    # run_in_background 是调度提示，不是 handler 的参数
+    call_args = {k: v for k, v in args.items() if k != "run_in_background"}
+    try:
+        return handler(**call_args)
+    except TypeError as e:
+        return f"Error: invalid tool arguments: {e}"
 
 # ── Background Tasks (s13 new) ──
 _bg_counter = 0
-background_tasks: dict[str, dict] = {}   # bg_id → {tool_use_id, command, status}
+background_tasks: dict[str, dict] = {}   # bg_id → {tool_call_id, command, status}
 background_results: dict[str, str] = {}   # bg_id → output
 background_lock = threading.Lock()
 
 
-def start_background_task(block) -> str:
+def start_background_task(tool_name: str, args: dict, tool_call_id: str) -> str:
     """Run tool in a daemon thread. Returns background task ID."""
     global _bg_counter
     _bg_counter += 1
     bg_id = f"bg_{_bg_counter:04d}"
-    cmd = block.input.get("command", block.name)
+    cmd = args.get("command", tool_name)
     def worker():
-        result = execute_tool(block)
+        try:
+            result = execute_tool(tool_name, args)
+        except Exception as e:
+            result = f"Error: {type(e).__name__}: {e}"
         with background_lock:
             background_tasks[bg_id]["status"] = "completed"
             background_results[bg_id] = result
     with background_lock:
         background_tasks[bg_id] = {
-            "tool_use_id": block.id,
+            "tool_call_id": tool_call_id,
             "command": cmd,
             "status": "running",
         }
@@ -384,6 +395,19 @@ def start_background_task(block) -> str:
     thread.start()
     print(f"  \033[33m[background] dispatched {bg_id}: {cmd[:40]}\033[0m")
     return bg_id
+
+BACKGROUND_WAIT_SECONDS = float(os.environ.get("BACKGROUND_WAIT_SECONDS", "30"))
+
+def wait_for_background(max_seconds: float | None = None):
+    """教学版没有异步事件循环：短暂等待后台任务，确保结果能注入下一轮。
+    生产环境应改成事件驱动（完成时主动唤醒 agent loop）。"""
+    deadline = time.monotonic() + (BACKGROUND_WAIT_SECONDS if max_seconds is None else max_seconds)
+    while True:
+        with background_lock:
+            pending = any(t["status"] == "running" for t in background_tasks.values())
+        if not pending or time.monotonic() >= deadline:
+            return
+        time.sleep(0.2)
 
 def collect_background_results() -> list[str]:
     """Collect completed background results as task_notification messages."""
@@ -406,20 +430,6 @@ def collect_background_results() -> list[str]:
         print(f"  \033[32m[background done] {bg_id}: "
               f"{task['command'][:40]} ({len(output)} chars)\033[0m")
     return notifications
-
-# ── Context ──
-def update_context(context: dict, messages: list) -> dict:
-    """Derive context from real state."""
-    memories = ""
-    if MEMORY_INDEX.exists():
-        content = MEMORY_INDEX.read_text().strip()
-        if content:
-            memories = content
-    return {
-        "enabled_tools": list(TOOL_HANDLERS.keys()),
-        "workspace": str(WORKDIR),
-        "memories": memories,
-    }
 
 # ── Agent Loop ──
 def agent_loop(messages: list, context: dict):
@@ -446,51 +456,58 @@ def agent_loop(messages: list, context: dict):
         for call in msg.tool_calls:
             function_name = call.function.name
             print(f"\033[36m> {function_name}\033[0m")
-            handler = TOOL_HANDLERS.get(function_name)
 
             # 无参工具（list_tasks）模型可能返回 ""，按 {} 处理
-            raw = call.function.arguments or "{}"
-            args = json.loads(raw)
-            
-            if should_run_background(function_name, args):
-                bg_id = start_background_task(block)
-                messages.append({
-                                "role": "tool_result",
-                                "tool_call_id": call.id,
-                                "content": f"[Background task {bg_id} started] "
-                                            f"Command: {block.input.get('command', '')}. "
-                                            f"Result will be available when complete.",
-                            })
-            else:
-                output = handler(**args) if handler else f"Unknown: {function_name}"
-                print(str(output)[:300])
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": str(output),
-                })
+            try:
+                args = json.loads(call.function.arguments or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments must be a JSON object")
+            except (json.JSONDecodeError, ValueError) as e:
+                args = {}
+                output = f"Error: invalid tool arguments: {e}"
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
+                continue
 
-        # Inject tool results + background notifications in one user message
-        user_content = list(results)
+            if should_run_background(function_name, args):
+                bg_id = start_background_task(function_name, args, call.id)
+                output = (f"[Background task {bg_id} started] "
+                          f"Command: {args.get('command', '')}. "
+                          f"Result will be available when complete.")
+            else:
+                output = execute_tool(function_name, args)
+                print(str(output)[:300])
+            # OpenAI 协议：每条工具结果必须是一条独立 tool 消息
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": str(output),
+            })
+
+        # 已完成后台任务的结果作为 user 消息注入，模型据此继续
+        with background_lock:
+            has_pending = any(t["status"] == "running" for t in background_tasks.values())
+        if has_pending:
+            print(f"  \033[33m[background] waiting up to {BACKGROUND_WAIT_SECONDS}s "
+                    f"for running task(s)\033[0m")
+            wait_for_background()
         bg_notifications = collect_background_results()
+        for notif in bg_notifications:
+            messages.append({"role": "user", "content": notif})
         if bg_notifications:
-            for notif in bg_notifications:
-                user_content.append({"type": "text", "text": notif})
             print(f"  \033[32m[inject] {len(bg_notifications)} background "
                     f"notification(s)\033[0m")
-        messages.append({"role": "user", "content": user_content})
         context = update_context(context, messages)
         system = get_system_prompt(context)
 
 
 if __name__ == "__main__":
-    print("s12: task system")
+    print("s13: background tasks")
     print("Enter a question, press Enter to send. Type q to quit.\n")
     history = []
     context = update_context({}, [])
     while True:
         try:
-            query = input("\033[36ms12 >> \033[0m")
+            query = input("\033[36ms13 >> \033[0m")
         except (EOFError, KeyboardInterrupt):
             break
         if query.strip().lower() in ("q", "exit", ""):

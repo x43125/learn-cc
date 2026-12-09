@@ -29,3 +29,4 @@ test_result/
 skills/
 .memory/
 .tasks/
+package-lock.json

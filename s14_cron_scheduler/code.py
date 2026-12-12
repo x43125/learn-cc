@@ -23,7 +23,7 @@ MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 client = ZhipuAiClient(api_key="ollama", base_url=OLLAMA_BASE_URL, max_retries=0)
-MODEL = os.environ["MODEL_ID"]
+MODEL = os.environ.get("OLLAMA_MODEL", os.environ.get("MODEL_ID", "gemma4:e4b"))
 
 TASKS_DIR = WORKDIR / ".tasks"
 TASKS_DIR.mkdir(exist_ok=True)
@@ -281,48 +281,61 @@ def should_run_background(tool_name: str, tool_input: dict) -> bool:
     return is_slow_operation(tool_name, tool_input)
 
 
-def execute_tool(block) -> str:
-    """Execute a tool call block, return output."""
-    handler = {
-        "bash": run_bash,
-        "read_file": run_read,
-        "write_file": run_write,
-        "create_task": run_create_task,
-        "list_tasks": run_list_tasks,
-        "get_task": run_get_task,
-        "claim_task": run_claim_task,
-        "complete_task": run_complete_task,
-        "schedule_cron": run_schedule_cron,
-        "list_crons": run_list_crons,
-        "cancel_cron": run_cancel_cron,
-    }.get(block.name)
-    if handler:
-        return handler(**block.input)
-    return f"Unknown tool: {block.name}"
+def execute_tool(tool_name: str, args: dict) -> str:
+    """Execute a tool by name with a dict of args. OpenAI style (no block object)."""
+    handler = TOOL_HANDLERS.get(tool_name)
+    if not handler:
+        return f"Unknown tool: {tool_name}"
+    # run_in_background 是调度提示，不是 handler 的参数
+    call_args = {k: v for k, v in args.items() if k != "run_in_background"}
+    try:
+        return handler(**call_args)
+    except TypeError as e:
+        return f"Error: invalid tool arguments: {e}"
 
 
-def start_background_task(block) -> str:
+def start_background_task(tool_name: str, args: dict, tool_call_id: str) -> str:
     """Run tool in a daemon thread. Returns background task ID."""
     global _bg_counter
     _bg_counter += 1
     bg_id = f"bg_{_bg_counter:04d}"
-    cmd = block.input.get("command", block.name)
+    cmd = args.get("command", tool_name)
 
     def worker():
-        result = execute_tool(block)
+        try:
+            result = execute_tool(tool_name, args)
+        except Exception as e:
+            result = f"Error: {type(e).__name__}: {e}"
         with background_lock:
             background_tasks[bg_id]["status"] = "completed"
             background_results[bg_id] = result
 
     with background_lock:
         background_tasks[bg_id] = {
-            "tool_use_id": block.id,
+            "tool_call_id": tool_call_id,
             "command": cmd,
             "status": "running",
         }
     threading.Thread(target=worker, daemon=True).start()
     print(f"  \033[33m[background] dispatched {bg_id}: {cmd[:40]}\033[0m")
     return bg_id
+
+
+BACKGROUND_WAIT_SECONDS = float(os.environ.get("BACKGROUND_WAIT_SECONDS", "30"))
+
+
+def wait_for_background(max_seconds: float | None = None):
+    """教学版没有异步事件循环：短暂等待后台任务，确保结果能注入下一轮。
+    生产环境应改成事件驱动（完成时主动唤醒 agent loop）。"""
+    deadline = time.monotonic() + (
+        BACKGROUND_WAIT_SECONDS if max_seconds is None else max_seconds
+    )
+    while True:
+        with background_lock:
+            pending = any(t["status"] == "running" for t in background_tasks.values())
+        if not pending or time.monotonic() >= deadline:
+            return
+        time.sleep(0.2)
 
 
 def collect_background_results() -> list[str]:
@@ -356,7 +369,7 @@ def collect_background_results() -> list[str]:
 
 # -- Cron Scheduler (s14 new) --
 
-DURABLE_PATH = WORKDIR / ".scheduled_tasks.json"
+DURABLE_PATH = WORKDIR / ".tasks/.scheduled_tasks.json"
 
 
 @dataclass
@@ -601,118 +614,180 @@ def run_cancel_cron(job_id: str) -> str:
     return cancel_job(job_id)
 
 
-# ── Tool Definitions ──
+# ── Tool Definitions (OpenAI style) ──
 TOOLS = [
     {
-        "name": "bash",
-        "description": "Run a shell command.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "run_in_background": {"type": "boolean"},
-            },
-            "required": ["command"],
-        },
-    },
-    {
-        "name": "read_file",
-        "description": "Read file contents.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "write_file",
-        "description": "Write content to a file.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-            "required": ["path", "content"],
-        },
-    },
-    {
-        "name": "create_task",
-        "description": "Create a new task with optional blockedBy dependencies.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "subject": {"type": "string"},
-                "description": {"type": "string"},
-                "blockedBy": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["subject"],
-        },
-    },
-    {
-        "name": "list_tasks",
-        "description": "List all tasks with status, owner, and dependencies.",
-        "input_schema": {"type": "object", "properties": {}, "required": []},
-    },
-    {
-        "name": "get_task",
-        "description": "Get full details of a specific task by ID.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string"}},
-            "required": ["task_id"],
-        },
-    },
-    {
-        "name": "claim_task",
-        "description": "Claim a pending task. Sets owner, changes status to in_progress.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string"}},
-            "required": ["task_id"],
-        },
-    },
-    {
-        "name": "complete_task",
-        "description": "Complete an in-progress task. Reports unblocked downstream tasks.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string"}},
-            "required": ["task_id"],
-        },
-    },
-    {
-        "name": "schedule_cron",
-        "description": "Schedule a cron job. cron is 5-field: min hour dom month dow.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "cron": {"type": "string", "description": "5-field cron expression"},
-                "prompt": {
-                    "type": "string",
-                    "description": "Message to inject when fired",
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "run_in_background": {
+                        "type": "boolean",
+                        "description": "Run in a background daemon thread; result delivered later.",
+                    },
                 },
-                "recurring": {
-                    "type": "boolean",
-                    "description": "True=recurring, False=one-shot",
-                },
-                "durable": {"type": "boolean", "description": "True=persist to disk"},
+                "required": ["command"],
             },
-            "required": ["cron", "prompt"],
         },
     },
     {
-        "name": "list_crons",
-        "description": "List all registered cron jobs.",
-        "input_schema": {"type": "object", "properties": {}, "required": []},
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read file contents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["path"],
+            },
+        },
     },
     {
-        "name": "cancel_cron",
-        "description": "Cancel a cron job by ID.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"job_id": {"type": "string"}},
-            "required": ["job_id"],
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write content to a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_task",
+            "description": "Create a new task with optional blockedBy dependencies.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string"},
+                    "description": {"type": "string"},
+                    "blockedBy": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["subject"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_tasks",
+            "description": "List all tasks with status, owner, and dependencies.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_task",
+            "description": "Get full details of a specific task by ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "claim_task",
+            "description": "Claim a pending task. Sets owner, changes status to in_progress.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "complete_task",
+            "description": "Complete an in-progress task. Reports unblocked downstream tasks.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_cron",
+            "description": "Schedule a cron job. cron is 5-field: min hour dom month dow.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cron": {
+                        "type": "string",
+                        "description": "5-field cron expression",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Message to inject when fired",
+                    },
+                    "recurring": {
+                        "type": "boolean",
+                        "description": "True=recurring, False=one-shot",
+                    },
+                    "durable": {
+                        "type": "boolean",
+                        "description": "True=persist to disk",
+                    },
+                },
+                "required": ["cron", "prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_crons",
+            "description": "List all registered cron jobs.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_cron",
+            "description": "Cancel a cron job by ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {"job_id": {"type": "string"}},
+                "required": ["job_id"],
+            },
         },
     },
 ]
+
+TOOL_HANDLERS = {
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "create_task": run_create_task,
+    "list_tasks": run_list_tasks,
+    "get_task": run_get_task,
+    "claim_task": run_claim_task,
+    "complete_task": run_complete_task,
+    "schedule_cron": run_schedule_cron,
+    "list_crons": run_list_crons,
+    "cancel_cron": run_cancel_cron,
+}
 
 
 # ── Context ──
@@ -724,7 +799,7 @@ def update_context(context: dict, messages: list) -> dict:
         if content:
             memories = content
     return {
-        "enabled_tools": [t["name"] for t in TOOLS],
+        "enabled_tools": [t["function"]["name"] for t in TOOLS],
         "workspace": str(WORKDIR),
         "memories": memories,
     }
@@ -742,55 +817,79 @@ def agent_loop(messages: list, context: dict) -> dict:
         for job in fired:
             messages.append({"role": "user", "content": f"[Scheduled] {job.prompt}"})
             print(f"  \033[35m[inject cron] {job.prompt[:50]}\033[0m")
+        request_messages = [{"role": "system", "content": system}] + messages
         try:
-            response = client.messages.create(
+            response = client.chat.completions.create(
                 model=MODEL,
-                system=system,
-                messages=messages,
+                messages=request_messages,
                 tools=TOOLS,
+                tool_choice="auto",
                 max_tokens=8000,
             )
         except Exception as e:
             messages.append(
                 {
                     "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": f"[Error] {type(e).__name__}: {e}"}
-                    ],
+                    "content": f"[Error] {type(e).__name__}: {e}",
                 }
             )
             return context
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        msg = response.choices[0].message
+        # 必须先回存 assistant（含 tool_calls），否则 tool 消息没有对应声明，直接 400
+        messages.append(msg.model_dump(exclude_none=True))
+        if not msg.tool_calls:
             return context
-        results = []
-        for block in response.content:
-            if block.type != "tool_use":
+        for call in msg.tool_calls:
+            function_name = call.function.name
+            print(f"\033[36m> {function_name}\033[0m")
+            # 无参工具（list_tasks/list_crons）模型可能返回 ""，按 {} 处理
+            try:
+                args = json.loads(call.function.arguments or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments must be a JSON object")
+            except (json.JSONDecodeError, ValueError) as e:
+                args = {}
+                output = f"Error: invalid tool arguments: {e}"
+                messages.append(
+                    {"role": "tool", "tool_call_id": call.id, "content": output}
+                )
                 continue
-            print(f"\033[36m> {block.name}\033[0m")
-            if should_run_background(block.name, block.input):
-                bg_id = start_background_task(block)
-                results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": f"[Background task {bg_id} started] "
-                        f"Result will be available when complete.",
-                    }
+            if should_run_background(function_name, args):
+                bg_id = start_background_task(function_name, args, call.id)
+                output = (
+                    f"[Background task {bg_id} started] "
+                    f"Result will be available when complete."
                 )
             else:
-                output = execute_tool(block)
+                output = execute_tool(function_name, args)
                 print(str(output)[:300])
-                results.append(
-                    {"type": "tool_result", "tool_use_id": block.id, "content": output}
-                )
-        # Merge background tool results + notifications into one user message
-        user_content = list(results)
+            # OpenAI 协议：每条工具结果必须是一条独立 tool 消息
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": str(output),
+                }
+            )
+        # 已完成后台任务的结果作为 user 消息注入，模型据此继续
+        with background_lock:
+            has_pending = any(
+                t["status"] == "running" for t in background_tasks.values()
+            )
+        if has_pending:
+            print(
+                f"  \033[33m[background] waiting up to {BACKGROUND_WAIT_SECONDS}s "
+                f"for running task(s)\033[0m"
+            )
+            wait_for_background()
         bg_notifications = collect_background_results()
+        for notif in bg_notifications:
+            messages.append({"role": "user", "content": notif})
         if bg_notifications:
-            for notif in bg_notifications:
-                user_content.append({"type": "text", "text": notif})
-        messages.append({"role": "user", "content": user_content})
+            print(
+                f"  \033[32m[inject] {len(bg_notifications)} background "
+                f"notification(s)\033[0m"
+            )
         context = update_context(context, messages)
         system = get_system_prompt(context)
 
@@ -800,21 +899,15 @@ session_context = update_context({}, [])
 
 
 def print_latest_assistant_text(messages: list):
-    """Print text blocks from the latest assistant message."""
+    """Print content from the latest assistant message (OpenAI style: plain string)."""
     if not messages:
         return
     msg = messages[-1]
     if not isinstance(msg, dict) or msg.get("role") != "assistant":
         return
     content = msg.get("content", "")
-    if isinstance(content, str):
+    if content:
         print(content)
-        return
-    for block in content:
-        if getattr(block, "type", None) == "text":
-            print(block.text)
-        elif isinstance(block, dict) and block.get("type") == "text":
-            print(block.get("text", ""))
 
 
 def run_agent_turn_locked(user_query: str | None = None):

@@ -30,3 +30,4 @@ skills/
 .memory/
 .tasks/
 package-lock.json
+.mailboxes/
